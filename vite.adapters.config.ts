@@ -1,14 +1,24 @@
-import { resolve } from 'path';
+import { relative, resolve } from 'path';
 import { defineConfig } from 'vite';
 import dts from 'vite-plugin-dts';
 
 export default defineConfig({
   plugins: [
     dts({
-      include: ['src/react/**/*', 'src/angular/**/*', 'src/vue/**/*', 'src/migrations/**/*', 'src/search/**/*', 'src/intl/**/*', 'src/index.ts', 'src/host/api/live_query.ts', 'src/types/**/*'],
+      include: ['src/react/**/*', 'src/angular/**/*', 'src/vue/**/*', 'src/migrations/**/*', 'src/search/**/*', 'src/intl/**/*', 'src/orm/**/*', 'src/index.ts', 'src/host/api/live_query.ts', 'src/types/**/*'],
       entryRoot: 'src',
       outDir: 'dist',
       beforeWriteFile: (filePath, content) => {
+        const rel = relative(resolve(__dirname, 'dist'), filePath).replace(/\\/g, '/');
+        if (rel === 'orm/metadata.d.ts' || rel === 'orm/eager_loader.d.ts') {
+          return false;
+        }
+        if (rel.startsWith('orm/')) {
+          return {
+            filePath,
+            content: content.replace(/((?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+)\.ts(['"])/g, '$1.js$2'),
+          };
+        }
         if (filePath.endsWith('migrations/index.d.ts')) {
           return {
             filePath: resolve(__dirname, 'dist/migrations.d.ts'),
@@ -68,6 +78,7 @@ export default defineConfig({
         migrations: resolve(__dirname, 'src/migrations/index.ts'),
         search: resolve(__dirname, 'src/search/index.ts'),
         intl: resolve(__dirname, 'src/intl/index.ts'),
+        orm: resolve(__dirname, 'src/orm/index.ts'),
         react: resolve(__dirname, 'src/react/index.ts'),
         angular: resolve(__dirname, 'src/angular/index.ts'),
         vue: resolve(__dirname, 'src/vue/index.ts'),

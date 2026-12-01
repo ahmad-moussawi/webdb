@@ -82,6 +82,7 @@ export default defineConfig({
         { find: "@ahmadmoussawi/webdb/vue", replacement: src("vue/index.ts") },
         { find: "@ahmadmoussawi/webdb/search", replacement: src("search/index.ts") },
         { find: "@ahmadmoussawi/webdb/intl", replacement: src("intl/index.ts") },
+        { find: "@ahmadmoussawi/webdb/orm", replacement: src("orm/index.ts") },
         { find: /^@ahmadmoussawi\/webdb$/, replacement: src("index.ts") },
       ],
     },
@@ -151,6 +152,10 @@ export default defineConfig({
           {
             text: "Database Migrations",
             link: "/guides/migrations",
+          },
+          {
+            text: "Type-Safe ORM & Models",
+            link: "/guides/orm",
           },
         ],
       },

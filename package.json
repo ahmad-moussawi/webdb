@@ -87,6 +87,11 @@
       "import": "./dist/intl.js",
       "require": "./dist/intl.cjs"
     },
+    "./orm": {
+      "types": "./dist/orm/index.d.ts",
+      "import": "./dist/orm.js",
+      "require": "./dist/orm.cjs"
+    },
     "./react": {
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js",
