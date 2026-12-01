@@ -4,7 +4,7 @@ import { withBase } from "vitepress";
 import { searchInMemory } from "@ahmadmoussawi/webdb/search";
 import { SIZE_METRICS } from "../constants";
 
-type CodeTab = "quickstart" | "dualcore" | "customstorage" | "transactions";
+type CodeTab = "quickstart" | "orm" | "dualcore" | "customstorage" | "transactions";
 const activeTab = ref<CodeTab>("quickstart");
 
 const codeSnippets: Record<CodeTab, string> = {
@@ -30,6 +30,29 @@ const paidOrders = await db
   .orderBy("total", "desc")
   .limit(10)
   .toArray();`,
+
+  orm: `import { Model, col, createOrm, type HasMany } from "@ahmadmoussawi/webdb/orm";
+
+class User extends Model {
+  static readonly table = "users";
+  static readonly columns = {
+    id: col.int32().primaryKey().autoInc(),
+    name: col.text().notNull(),
+    email: col.text().notNull().unique(),
+  };
+  declare id: number;
+  declare name: string;
+  declare email: string;
+  public posts(): HasMany<Post, "authorId"> {
+    return this.hasMany(() => Post, { foreignKey: "authorId", localKey: "id" });
+  }
+}
+
+const orm = createOrm(db, { users: User, posts: Post });
+await orm.syncSchema();
+
+// Batched eager loading narrows user.relations.posts in TypeScript
+const authors = await orm.users.query().with({ posts: true }).get();`,
 
   dualcore: `import { WebDB } from "@ahmadmoussawi/webdb/slim";
 import { WasmEngine } from "@ahmadmoussawi/webdb/core/wasm";
@@ -203,19 +226,19 @@ function highlightCode(code: string): string {
 
   // 4. Keywords (safe because strings & comments are already tokenized)
   html = html.replace(
-    /\b(await|async|const|let|var|function|return|true|false|null|import|from|new|export|class|implements|extends|override|super|type|for|of|if|throw|private)\b/g,
+    /\b(await|async|const|let|var|function|return|true|false|null|import|from|new|export|class|implements|extends|override|super|type|for|of|if|throw|private|public|static|readonly|declare|as)\b/g,
     (m) => saveToken(`<span class="hl-kw">${m}</span>`),
   );
 
   // 5. Types
   html = html.replace(
-    /\b(UUID|ULID|TEXT|INT32|INT64|FLOAT64|BLOB|WebDB|WasmEngine|JsEngine|IdbStorage|OpfsStorage|MemoryStorage|NodeFsStorage|RemoteCatalogStorage|CustomAdapter|IVfsAdapter|RequestInit|Array|URL|DataType|Intl|Promise|Uint8Array|Error|string|number|boolean)\b/g,
+    /\b(UUID|ULID|TEXT|INT32|INT64|FLOAT64|BLOB|WebDB|WasmEngine|JsEngine|IdbStorage|OpfsStorage|MemoryStorage|NodeFsStorage|RemoteCatalogStorage|CustomAdapter|IVfsAdapter|RequestInit|Array|URL|DataType|Intl|Promise|Uint8Array|Error|Model|ModelQueryBuilder|HasOne|HasMany|BelongsTo|BelongsToMany|Date|string|number|boolean)\b/g,
     (m) => saveToken(`<span class="hl-type">${m}</span>`),
   );
 
   // 6. Function calls
   html = html.replace(
-    /\b(createTable|createIndex|alterTable|addColumn|from|where|whereNotNull|orderBy|limit|toArray|first|transaction|insert|insertMany|update|open|useLiveQuery|useLiveQueryData|liveQuerySignal|liveQuery\$|liveQuery|live|join|select|sum|count|groupBy|having|ref|signal|injectWebDB|useWebDB|provideWebDB|randomUUID|catch|renderOrders|readPages|writePages|fetch|arrayBuffer|subarray|registerFunction|registerBatchedFunction|createSearchIndex|buildQuery|NumberFormat|onBeforeCommit|coalesced|exportBinary|defineMigration)\b(?=\()/g,
+    /\b(createTable|createIndex|alterTable|addColumn|from|where|whereNotNull|orderBy|limit|toArray|first|transaction|insert|insertMany|update|open|useLiveQuery|useLiveQueryData|liveQuerySignal|liveQuery\$|liveQuery|live|liveFirst|join|select|sum|count|groupBy|having|ref|signal|injectWebDB|useWebDB|provideWebDB|randomUUID|catch|renderOrders|readPages|writePages|fetch|arrayBuffer|subarray|registerFunction|registerBatchedFunction|createSearchIndex|buildQuery|NumberFormat|onBeforeCommit|coalesced|exportBinary|defineMigration|int32|int64|float64|text|uuid|ulid|boolean|timestamp|json|enum|primaryKey|autoInc|autoUuid|autoUlid|notNull|nullable|default|unique|indexed|column|hidden|hasOne|hasMany|belongsTo|belongsToMany|createOrm|syncSchema|with|withCount|whereHas|query|get|create|save|destroy|sync|whereIn|findOrFail)\b(?=\()/g,
     (m) => saveToken(`<span class="hl-fn">${m}</span>`),
   );
 
@@ -449,6 +472,80 @@ const copyUdfCode = () => {
   navigator.clipboard.writeText(udfSnippet);
   copyUdfStatus.value = true;
   setTimeout(() => (copyUdfStatus.value = false), 2000);
+};
+
+type OrmTab = "models" | "relations" | "live";
+const activeOrmTab = ref<OrmTab>("models");
+
+const ormSnippets: Record<OrmTab, string> = {
+  models: `import { Model, col, createOrm, type HasMany } from "@ahmadmoussawi/webdb/orm";
+
+export class User extends Model {
+  static readonly table = "users";
+  static readonly columns = {
+    id: col.int32().primaryKey().autoInc(),
+    name: col.text().notNull(),
+    email: col.text().notNull().unique(),
+    role: col.enum(["admin", "member"] as const).default("member"),
+    createdAt: col.timestamp().column("created_at"),
+  };
+  static readonly timestamps = { createdAt: "createdAt" } as const;
+
+  // Explicit \`declare\` properties match \`columns\` at compile time
+  declare id: number;
+  declare name: string;
+  declare email: string;
+  declare role: "admin" | "member";
+  declare createdAt: Date;
+
+  public posts(): HasMany<Post, "authorId"> {
+    return this.hasMany(() => Post, { foreignKey: "authorId", localKey: "id" });
+  }
+}`,
+
+  relations: `const orm = createOrm(db, { users: User, posts: Post, roles: Role });
+await orm.syncSchema();
+
+// Batched WHERE IN eager loading + counts (zero N+1 queries)
+const authors = await orm.users
+  .query()
+  .whereHas("posts", (q) => q.where("published", "=", true))
+  .with({
+    posts: { orderBy: { column: "createdAt", direction: "desc" }, limit: 5 },
+    roles: true,
+  })
+  .withCount({ posts: true })
+  .get();
+
+// Statically narrowed: only requested relations & pivot fields exist!
+authors[0].relations.posts[0].title;
+authors[0].relations.roles[0].pivot.assignedAt;
+authors[0].counts.posts;`,
+
+  live: `// Reactive ORM queries track parent, child, and pivot tables automatically
+const sub = orm.users
+  .query()
+  .where("role", "=", "admin")
+  .with({ posts: { where: (q) => q.where("published", "=", true) } })
+  .live((admins) => {
+    renderAdminDashboard(admins);
+  });
+
+// Dirty-tracked updates or relation writes trigger updates across tabs
+const alice = await orm.users.findOrFail(1);
+alice.name = "Alice M.";
+await alice.save(); // Updates ONLY \`name\` (plus updatedAt if enabled)`,
+};
+
+const renderedOrmLines = computed(() =>
+  highlightCode(ormSnippets[activeOrmTab.value]).split("\n"),
+);
+
+const copyOrmStatus = ref(false);
+const copyOrmCode = () => {
+  navigator.clipboard.writeText(ormSnippets[activeOrmTab.value]);
+  copyOrmStatus.value = true;
+  setTimeout(() => (copyOrmStatus.value = false), 2000);
 };
 
 const installCopied = ref(false);
@@ -1074,6 +1171,7 @@ const renderedDualCoreCode = computed(() =>
 const bundleEngine = ref<"wasm" | "js">("wasm");
 const bundleReact = ref(true);
 const bundleSearch = ref(false);
+const bundleOrm = ref(false);
 
 const bundleCode = computed(() => {
   const lines = [
@@ -1091,6 +1189,11 @@ const bundleCode = computed(() => {
       `import { createSearchIndex } from "@ahmadmoussawi/webdb/search";`,
     );
   }
+  if (bundleOrm.value) {
+    lines.push(
+      `import { Model, col, createOrm } from "@ahmadmoussawi/webdb/orm";`,
+    );
+  }
   return highlightCode(lines.join("\n")).split("\n");
 });
 
@@ -1098,10 +1201,12 @@ const bundleSummary = computed(() => {
   const parts = ["Slim Core", bundleEngine.value === "wasm" ? "WASM (~19 KB)" : "Pure JS", "IDB"];
   if (bundleReact.value) parts.push("React (<1 KB)");
   if (bundleSearch.value) parts.push("Search");
+  if (bundleOrm.value) parts.push("ORM");
   const pct =
     (bundleEngine.value === "wasm" ? 12 : 10) +
     (bundleReact.value ? 2 : 0) +
-    (bundleSearch.value ? 3 : 0);
+    (bundleSearch.value ? 3 : 0) +
+    (bundleOrm.value ? 4 : 0);
   return { parts, pct };
 });
 
@@ -1225,9 +1330,11 @@ const renderedMigrationCode = computed(() =>
           </h1>
 
           <p class="hero-lead">
-            Type-safe relational queries, reactive <strong>Live Queries</strong>,
-            and typo-tolerant search over IndexedDB &amp; OPFS. Tiny bundle,
-            dual WASM/JS core, and zero <code>COOP/COEP</code> server headers.
+            Type-safe relational queries, an optional
+            <strong>class-first ORM</strong>, reactive
+            <strong>Live Queries</strong>, and typo-tolerant search over
+            IndexedDB &amp; OPFS. Tiny bundle, dual WASM/JS core, and zero
+            <code>COOP/COEP</code> server headers.
           </p>
 
           <div class="hero-actions">
@@ -1526,6 +1633,12 @@ const renderedMigrationCode = computed(() =>
               @click="activeTab = 'quickstart'"
             >
               quick-start.ts
+            </button>
+            <button
+              :class="['ttab', { active: activeTab === 'orm' }]"
+              @click="activeTab = 'orm'"
+            >
+              orm-models.ts
             </button>
             <button
               :class="['ttab', { active: activeTab === 'dualcore' }]"
@@ -2218,6 +2331,14 @@ const renderedMigrationCode = computed(() =>
                   >
                     {{ bundleSearch ? "✓ Search" : "+ Search" }}
                   </button>
+                  <button
+                    type="button"
+                    :aria-pressed="bundleOrm"
+                    :class="['mini-pill-btn', { active: bundleOrm }]"
+                    @click="bundleOrm = !bundleOrm"
+                  >
+                    {{ bundleOrm ? "✓ ORM" : "+ ORM (0B unused)" }}
+                  </button>
                 </div>
 
                 <div class="mini-code-box">
@@ -2898,6 +3019,120 @@ const renderedMigrationCode = computed(() =>
     </section>
 
     <!-- ======================================================================
+         5C. TYPE-SAFE ORM — SPLIT SHOWCASE
+         ====================================================================== -->
+    <section class="section-block orm-section">
+      <div class="split-feature-grid">
+        <!-- LEFT: INTERACTIVE 3-TAB ORM TERMINAL -->
+        <div class="split-code-col">
+          <div class="terminal-window term-violet">
+            <div class="terminal-header">
+              <div class="terminal-dots" aria-hidden="true">
+                <span class="tdot tdot-red"></span>
+                <span class="tdot tdot-amber"></span>
+                <span class="tdot tdot-green"></span>
+              </div>
+              <div class="terminal-tabs">
+                <button
+                  type="button"
+                  :class="['ttab', { active: activeOrmTab === 'models' }]"
+                  @click="activeOrmTab = 'models'"
+                >
+                  models.ts
+                </button>
+                <button
+                  type="button"
+                  :class="['ttab', { active: activeOrmTab === 'relations' }]"
+                  @click="activeOrmTab = 'relations'"
+                >
+                  relations.ts
+                </button>
+                <button
+                  type="button"
+                  :class="['ttab', { active: activeOrmTab === 'live' }]"
+                  @click="activeOrmTab = 'live'"
+                >
+                  live-orm.ts
+                </button>
+              </div>
+              <button type="button" class="terminal-copy" @click="copyOrmCode">
+                {{ copyOrmStatus ? "Copied ✓" : "Copy" }}
+              </button>
+            </div>
+
+            <div class="terminal-body">
+              <div
+                v-for="(line, index) in renderedOrmLines"
+                :key="index"
+                class="code-line"
+              >
+                <span class="line-num">{{ index + 1 }}</span>
+                <span class="line-content" v-html="line || '&nbsp;'"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- RIGHT: ORM NARRATIVE & HIGHLIGHTS -->
+        <div class="split-udf-info">
+          <div class="split-header-left">
+            <span class="section-eyebrow eyebrow-violet">
+              TYPE-SAFE ORM (@ahmadmoussawi/webdb/orm)
+            </span>
+            <h2 class="section-title split-title">
+              Class-First Models, Zero Runtime Magic
+            </h2>
+            <p class="section-subtitle">
+              Prefer structured domain classes over raw row objects? Define
+              columns, relations, scopes, and hooks directly inside
+              <code>Model</code> subclasses—with compile-time parity checks and
+              <strong>0 bytes</strong> added unless imported.
+            </p>
+          </div>
+
+          <ul class="split-points-list">
+            <li class="split-point">
+              <span class="point-badge badge-violet" aria-hidden="true">✓</span>
+              <div>
+                <strong>Zero-magic compile-time safety:</strong> no proxies, no
+                decorators, no implicit pluralization, and static drift detection
+                between <code>columns</code> and <code>declare</code> fields.
+              </div>
+            </li>
+            <li class="split-point">
+              <span class="point-badge badge-violet" aria-hidden="true">✓</span>
+              <div>
+                <strong>Batched relations &amp; typed pivots:</strong>
+                <code>HasOne</code>, <code>HasMany</code>, <code>BelongsTo</code>,
+                and <code>BelongsToMany</code> with chunked <code>.with()</code>
+                eager loading and narrowed <code>instance.relations</code>.
+              </div>
+            </li>
+            <li class="split-point">
+              <span class="point-badge badge-violet" aria-hidden="true">✓</span>
+              <div>
+                <strong>Dirty tracking &amp; reactive <code>.live()</code>:</strong>
+                partial updates, soft deletes, atomic
+                <code>orm.transaction()</code>, and live subscriptions that
+                track parent, child, and pivot tables automatically.
+              </div>
+            </li>
+          </ul>
+
+          <div class="split-actions">
+            <a :href="withBase('/orm/')" class="btn btn-primary">
+              <span>Explore ORM Docs</span>
+              <span class="btn-arrow">→</span>
+            </a>
+            <a :href="withBase('/orm/relations')" class="btn btn-secondary">
+              <span>Relations &amp; Eager Loading</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================================
          6A. PROVEN PERFORMANCE (BENCHMARKS)
          ====================================================================== -->
     <section id="benchmarks" class="section-block bench-section">
@@ -3271,6 +3506,30 @@ const renderedMigrationCode = computed(() =>
                   <span>
                     <strong>Fluent TypeScript</strong> JOINs, GROUP BY &amp;
                     subqueries
+                  </span>
+                </span>
+              </td>
+            </tr>
+            <tr>
+              <th scope="row" class="td-feature">Typed ORM &amp; Relations</th>
+              <td class="td-bad">
+                <span class="cmp-cell">
+                  <span class="cmp-icon cmp-bad" aria-hidden="true">✕</span>
+                  <span>Manual object mapping</span>
+                </span>
+              </td>
+              <td class="td-neutral">
+                <span class="cmp-cell">
+                  <span class="cmp-icon cmp-warn" aria-hidden="true">!</span>
+                  <span>Requires separate third-party ORM</span>
+                </span>
+              </td>
+              <td class="td-good">
+                <span class="cmp-cell">
+                  <span class="cmp-icon cmp-good" aria-hidden="true">✓</span>
+                  <span>
+                    <strong>Optional Zero-Magic ORM</strong> with relations,
+                    eager loading &amp; <code>.live()</code>
                   </span>
                 </span>
               </td>
@@ -4512,6 +4771,11 @@ code {
   background: rgba(244, 63, 94, 0.12);
 }
 
+.eyebrow-violet {
+  color: #8b5cf6;
+  background: rgba(139, 92, 246, 0.12);
+}
+
 .section-title {
   font-size: clamp(1.45rem, 1.15rem + 1.3vw, 2.2rem);
   font-weight: 800;
@@ -4578,6 +4842,13 @@ code {
   box-shadow:
     var(--webdb-term-shadow),
     0 12px 32px rgba(244, 63, 94, 0.08);
+}
+
+.term-violet {
+  border-color: rgba(139, 92, 246, 0.32);
+  box-shadow:
+    var(--webdb-term-shadow),
+    0 12px 32px rgba(139, 92, 246, 0.08);
 }
 
 .terminal-header {
@@ -5484,6 +5755,15 @@ code {
 
 :global(.dark) .badge-rose {
   color: #fb7185;
+}
+
+.badge-violet {
+  color: #7c3aed;
+  background: rgba(139, 92, 246, 0.15);
+}
+
+:global(.dark) .badge-violet {
+  color: #a78bfa;
 }
 
 .split-actions {

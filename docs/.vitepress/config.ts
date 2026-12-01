@@ -111,6 +111,7 @@ export default defineConfig({
 
     nav: [
       { text: "Docs", link: "/getting-started" },
+      { text: "ORM", link: "/orm/" },
       { text: "Live Demos", link: "/demos/" },
       { text: "API", link: "/reference/api-reference" },
       { text: "Studio IDE", link: "https://studio.webdb.dev/" },
@@ -153,10 +154,6 @@ export default defineConfig({
             text: "Database Migrations",
             link: "/guides/migrations",
           },
-          {
-            text: "Type-Safe ORM & Models",
-            link: "/guides/orm",
-          },
         ],
       },
       {
@@ -185,6 +182,35 @@ export default defineConfig({
           {
             text: "Intl & Date/Number Formatting",
             link: "/guides/intl-formatting",
+          },
+        ],
+      },
+      {
+        text: "Type-Safe ORM",
+        items: [
+          {
+            text: "Overview & Quick Start",
+            link: "/orm/",
+          },
+          {
+            text: "Models, Columns & Schema",
+            link: "/orm/models-and-columns",
+          },
+          {
+            text: "CRUD, Hooks & Soft Deletes",
+            link: "/orm/crud-and-lifecycle",
+          },
+          {
+            text: "Querying, Scopes & Pagination",
+            link: "/orm/querying-and-scopes",
+          },
+          {
+            text: "Relations & Eager Loading",
+            link: "/orm/relations",
+          },
+          {
+            text: "Transactions & Live Queries",
+            link: "/orm/transactions-and-reactivity",
           },
         ],
       },
