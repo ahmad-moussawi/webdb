@@ -1241,4 +1241,196 @@ describe('WebDB ORM Core (@ahmadmoussawi/webdb/orm)', () => {
     // @ts-expect-error invalid index column key caught at compile time
     void (() => Model.define({ table: 'bad_idx', columns: { id: col.int32().primaryKey() }, indexes: [{ columns: ['missing'] }] }));
   });
+
+  it('streams records lazily via chunks, lazy, chunksById, lazyById, and chunkById (ULID, INT32, INT64)', async () => {
+    class UlidEvent extends Model.define({
+      table: 'ulid_events',
+      columns: {
+        id: col.ulid().primaryKey().autoUlid(),
+        seq: col.int32().notNull(),
+        active: col.boolean().default(true),
+        category: col.text().default('general'),
+      },
+    }) {}
+
+    class IntEvent extends Model.define({
+      table: 'int_events',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        label: col.text().notNull(),
+      },
+    }) {}
+
+    class BigIntEvent extends Model.define({
+      table: 'bigint_events',
+      columns: {
+        id: col.int64().primaryKey().autoInc(),
+        label: col.text().notNull(),
+      },
+    }) {}
+
+    class CompositeEvent extends Model.define({
+      table: 'composite_events',
+      columns: {
+        orgId: col.int32().primaryKey(),
+        itemId: col.int32().primaryKey(),
+        title: col.text().notNull(),
+      },
+    }) {}
+
+    const db = await setupDb('orm_streaming');
+    const orm = createOrm(db, {
+      ulids: UlidEvent,
+      ints: IntEvent,
+      bigints: BigIntEvent,
+      comps: CompositeEvent,
+    });
+    await orm.syncSchema();
+
+    // Seed 12 monotonic ULIDs sequentially so order is deterministic
+    const seededIds: string[] = [];
+    for (let i = 1; i <= 12; i++) {
+      const ev = await orm.ulids.create({
+        seq: i,
+        active: true,
+        category: i === 11 ? 'vip' : 'general',
+      });
+      seededIds.push(ev.id);
+    }
+
+    // 1. Keyset chunksById + lazyById on ULID PK (asc & desc)
+    const ascChunks: number[][] = [];
+    for await (const batch of orm.ulids.chunksById(5)) {
+      ascChunks.push(batch.map((e) => e.seq));
+    }
+    expect(ascChunks).toEqual([
+      [1, 2, 3, 4, 5],
+      [6, 7, 8, 9, 10],
+      [11, 12],
+    ]);
+
+    const descSeqs: number[] = [];
+    for await (const item of orm.ulids.lazyById(4, undefined, 'desc')) {
+      descSeqs.push(item.seq);
+    }
+    expect(descSeqs).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+
+    // 2. Early break stops fetching further chunks
+    const fromSpy = vi.spyOn(db, 'from');
+    const earlySeqs: number[] = [];
+    for await (const item of orm.ulids.query().lazyById(3)) {
+      earlySeqs.push(item.seq);
+      if (earlySeqs.length === 4) break;
+    }
+    expect(earlySeqs).toEqual([1, 2, 3, 4]);
+    expect(fromSpy).toHaveBeenCalledTimes(2);
+    fromSpy.mockRestore();
+
+    // 3. Respects limit() & offset() and Repository offset-based chunks()/lazy()
+    const slicedChunks: number[][] = [];
+    for await (const batch of orm.ulids
+      .query()
+      .orderBy('seq', 'desc')
+      .offset(2)
+      .limit(5)
+      .chunks(2)) {
+      slicedChunks.push(batch.map((e) => e.seq));
+    }
+    expect(slicedChunks).toEqual([[10, 9], [8, 7], [6]]);
+
+    const keysetSliced: number[] = [];
+    for await (const item of orm.ulids
+      .query()
+      .offset(3)
+      .limit(5)
+      .lazyById(2)) {
+      keysetSliced.push(item.seq);
+    }
+    expect(keysetSliced).toEqual([4, 5, 6, 7, 8]);
+
+    // Zero limit yields nothing
+    const zeroItems: UlidEvent[] = [];
+    for await (const item of orm.ulids.query().limit(0).lazy()) {
+      zeroItems.push(item);
+    }
+    expect(zeroItems).toEqual([]);
+
+    // 4. Keyset + .orWhere() isolation: keyset > lastKey must NOT be bypassed by user OR
+    const orQuerySeqs: number[] = [];
+    for await (const item of orm.ulids
+      .query()
+      .where('seq', '<=', 2)
+      .orWhere('category', '=', 'vip')
+      .lazyById(2)) {
+      orQuerySeqs.push(item.seq);
+    }
+    expect(orQuerySeqs).toEqual([1, 2, 11]);
+
+    // 5. Custom keyset column + mid-iteration mutation safety
+    // Mutating `active = false` on every row in chunkById must still process all 12 rows once
+    const seenWhileMutating: number[] = [];
+    await orm.ulids
+      .where('active', '=', true)
+      .chunkById(4, async (batch) => {
+        for (const item of batch) {
+          seenWhileMutating.push(item.seq);
+          await item.update({ active: false });
+        }
+      }, 'seq', 'asc');
+    expect(seenWhileMutating).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect(await orm.ulids.where('active', '=', true).count()).toBe(0);
+
+    // 6. Mid-iteration deletion safety with lazyById() on INT32 and INT64 PKs
+    await orm.ints.createMany([
+      { label: 'i1' },
+      { label: 'i2' },
+      { label: 'i3' },
+      { label: 'i4' },
+      { label: 'i5' },
+    ]);
+    const deletedIntLabels: string[] = [];
+    for await (const row of orm.ints.lazyById(2)) {
+      deletedIntLabels.push(row.label);
+      await row.delete();
+    }
+    expect(deletedIntLabels).toEqual(['i1', 'i2', 'i3', 'i4', 'i5']);
+    expect(await orm.ints.count()).toBe(0);
+
+    await orm.bigints.createMany([
+      { label: 'b1' },
+      { label: 'b2' },
+      { label: 'b3' },
+      { label: 'b4' },
+    ]);
+    const bigintLabels: string[] = [];
+    for await (const row of orm.bigints.lazyById(2)) {
+      bigintLabels.push(row.label);
+    }
+    expect(bigintLabels).toEqual(['b1', 'b2', 'b3', 'b4']);
+
+    // 7. Error boundaries
+    await expect(async () => {
+      for await (const _ of orm.comps.lazyById(2)) {
+        void _;
+      }
+    }).rejects.toThrow(InvalidModelConfigurationError);
+
+    await expect(async () => {
+      for await (const _ of orm.ulids.query().lazyById(2, 'missingCol' as any)) {
+        void _;
+      }
+    }).rejects.toThrow(InvalidModelConfigurationError);
+
+    await expect(async () => {
+      for await (const _ of orm.ulids.lazy(Number.NaN)) {
+        void _;
+      }
+    }).rejects.toThrow(InvalidModelConfigurationError);
+
+    await expect(async () => {
+      for await (const _ of orm.ulids.chunks(Number.POSITIVE_INFINITY)) {
+        void _;
+      }
+    }).rejects.toThrow(InvalidModelConfigurationError);
+  });
 });

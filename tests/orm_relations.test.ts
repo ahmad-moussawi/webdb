@@ -974,4 +974,50 @@ describe('WebDB ORM Relations & Eager Loading (@ahmadmoussawi/webdb/orm)', () =>
     await waitForCondition(() => snapshots[snapshots.length - 1] === 2);
     liveCtrl.destroy();
   });
+
+  it('streams eager-loaded relations and counts cleanly across lazyById() and chunksById()', async () => {
+    const { orm } = await createTestOrm('orm_rel_streaming');
+    const alice = await orm.users.create({ name: 'Alice' });
+    const bob = await orm.users.create({ name: 'Bob' });
+    const carol = await orm.users.create({ name: 'Carol' });
+    const dave = await orm.users.create({ name: 'Dave' });
+
+    await alice.posts().createMany([
+      { title: 'A1', published: true },
+      { title: 'A2', published: false },
+    ]);
+    await bob.posts().create({ title: 'B1', published: true });
+    await dave.posts().create({ title: 'D1', published: true });
+    void carol;
+
+    const streamed: Array<{ name: string; pubCount: number; totalPosts: number }> =
+      [];
+    for await (const user of orm.users
+      .query()
+      .with({ posts: { where: (q) => q.where('published', '=', true) } })
+      .withCount({ posts: true })
+      .lazyById(2)) {
+      streamed.push({
+        name: user.name,
+        pubCount: user.relations.posts.length,
+        totalPosts: user.counts.posts,
+      });
+    }
+
+    expect(streamed).toEqual([
+      { name: 'Alice', pubCount: 1, totalPosts: 2 },
+      { name: 'Bob', pubCount: 1, totalPosts: 1 },
+      { name: 'Carol', pubCount: 0, totalPosts: 0 },
+      { name: 'Dave', pubCount: 1, totalPosts: 1 },
+    ]);
+
+    const chunkNames: string[][] = [];
+    for await (const batch of orm.users
+      .query()
+      .with({ posts: true })
+      .chunksById(3, 'id', 'desc')) {
+      chunkNames.push(batch.map((u) => `${u.name}:${u.relations.posts.length}`));
+    }
+    expect(chunkNames).toEqual([['Dave:1', 'Carol:0', 'Bob:1'], ['Alice:2']]);
+  });
 });

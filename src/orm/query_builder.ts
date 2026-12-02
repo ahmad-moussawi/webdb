@@ -1260,6 +1260,90 @@ export class ModelQueryBuilder<
     };
   }
 
+  private resolveChunkSize(size: number): number {
+    if (typeof size !== 'number' || !Number.isFinite(size)) {
+      throw new InvalidModelConfigurationError(
+        `Chunk size must be a finite positive number (received ${String(size)})`,
+      );
+    }
+    return Math.max(1, Math.floor(size));
+  }
+
+  private resolveKeysetColumn(column?: ColumnKey<TM>): string {
+    if (column !== undefined) {
+      if (!this.meta.columns[column]) {
+        throw new InvalidModelConfigurationError(
+          `Keyset column "${column}" does not exist on model "${this.meta.name}"`,
+        );
+      }
+      return column;
+    }
+    if (this.meta.pkProps.length === 1) {
+      return this.meta.pkProps[0];
+    }
+    if (this.meta.pkProps.length === 0) {
+      throw new InvalidModelConfigurationError(
+        `Model "${this.meta.name}" has no primaryKey column; pass an explicit column to chunkById()/chunksById()/lazyById()`,
+      );
+    }
+    throw new InvalidModelConfigurationError(
+      `Model "${this.meta.name}" has a composite primary key (${this.meta.pkProps.join(', ')}); pass an explicit single column to chunkById()/chunksById()/lazyById()`,
+    );
+  }
+
+  /**
+   * Async-generator version of `chunk()` that yields each page of models cleanly
+   * using OFFSET pagination while preserving custom `orderBy()`, `limit()`, and `offset()`.
+   */
+  public async *chunks(
+    size: number = 500,
+  ): AsyncGenerator<
+    Array<ApplyEager<InstanceType<TM>, TModels, TLoaded, TCounts>>,
+    void,
+    undefined
+  > {
+    const chunkSize = this.resolveChunkSize(size);
+    const snapshot = this.clone();
+    let offset = this.offsetCount ?? 0;
+    let remaining = this.limitCount;
+
+    while (true) {
+      const take =
+        remaining !== null ? Math.min(chunkSize, remaining) : chunkSize;
+      if (take <= 0) break;
+
+      const batch = await snapshot.clone().offset(offset).limit(take).get();
+      if (batch.length === 0) break;
+
+      yield batch;
+
+      if (batch.length < take) break;
+      offset += batch.length;
+      if (remaining !== null) {
+        remaining -= batch.length;
+        if (remaining <= 0) break;
+      }
+    }
+  }
+
+  /**
+   * Streams matching models one by one while internally fetching them in bounded chunks.
+   * Honors custom `orderBy()`, `limit()`, and `offset()` clauses and stops immediately on `break`.
+   */
+  public async *lazy(
+    chunkSize: number = 500,
+  ): AsyncGenerator<
+    ApplyEager<InstanceType<TM>, TModels, TLoaded, TCounts>,
+    void,
+    undefined
+  > {
+    for await (const batch of this.chunks(chunkSize)) {
+      for (const item of batch) {
+        yield item;
+      }
+    }
+  }
+
   public async chunk(
     size: number,
     callback: (
@@ -1267,15 +1351,109 @@ export class ModelQueryBuilder<
       page: number,
     ) => Promise<boolean | void> | boolean | void,
   ): Promise<void> {
-    const chunkSize = Math.max(1, Math.floor(size));
     let page = 1;
-    let offset = 0;
-    while (true) {
-      const batch = await this.clone().offset(offset).limit(chunkSize).get();
-      if (batch.length === 0) break;
+    for await (const batch of this.chunks(size)) {
       const res = await callback(batch, page);
-      if (res === false || batch.length < chunkSize) break;
-      offset += chunkSize;
+      if (res === false) break;
+      page += 1;
+    }
+  }
+
+  /**
+   * Streams arrays of matching models using keyset (`WHERE col > lastKey`) pagination.
+   * Safe against skipped or duplicated rows when records are updated or deleted mid-iteration.
+   */
+  public async *chunksById(
+    size: number = 500,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): AsyncGenerator<
+    Array<ApplyEager<InstanceType<TM>, TModels, TLoaded, TCounts>>,
+    void,
+    undefined
+  > {
+    const chunkSize = this.resolveChunkSize(size);
+    const keyProp = this.resolveKeysetColumn(column);
+    const op: ComparisonOperator = direction === 'desc' ? '<' : '>';
+
+    const base = this.clone();
+    const initialOffset = this.offsetCount;
+    let remaining = this.limitCount;
+    base.orderClauses = [{ prop: keyProp, direction }];
+    base.offsetCount = null;
+    base.limitCount = null;
+
+    let lastKey: unknown;
+    let hasLastKey = false;
+
+    while (true) {
+      const take =
+        remaining !== null ? Math.min(chunkSize, remaining) : chunkSize;
+      if (take <= 0) break;
+
+      const batchQuery = base.clone();
+      if (hasLastKey) {
+        batchQuery.addBaseWhere(keyProp, op, lastKey);
+      } else if (initialOffset !== null) {
+        batchQuery.offset(initialOffset);
+      }
+
+      const batch = await batchQuery.limit(take).get();
+      if (batch.length === 0) break;
+
+      yield batch;
+
+      if (batch.length < take) break;
+      if (remaining !== null) {
+        remaining -= batch.length;
+        if (remaining <= 0) break;
+      }
+
+      const nextKey = (batch[batch.length - 1] as Record<string, unknown>)[
+        keyProp
+      ];
+      if (nextKey === null || nextKey === undefined) break;
+      lastKey = nextKey;
+      hasLastKey = true;
+    }
+  }
+
+  /**
+   * Streams matching models one by one using keyset (`WHERE col > lastKey`) pagination.
+   * Ideal for large ULID / integer tables and syncing or mutating records during iteration.
+   */
+  public async *lazyById(
+    chunkSize: number = 500,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): AsyncGenerator<
+    ApplyEager<InstanceType<TM>, TModels, TLoaded, TCounts>,
+    void,
+    undefined
+  > {
+    for await (const batch of this.chunksById(chunkSize, column, direction)) {
+      for (const item of batch) {
+        yield item;
+      }
+    }
+  }
+
+  /**
+   * Callback-based keyset chunking (`WHERE col > lastKey`). Return `false` to stop early.
+   */
+  public async chunkById(
+    size: number,
+    callback: (
+      items: Array<ApplyEager<InstanceType<TM>, TModels, TLoaded, TCounts>>,
+      page: number,
+    ) => Promise<boolean | void> | boolean | void,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): Promise<void> {
+    let page = 1;
+    for await (const batch of this.chunksById(size, column, direction)) {
+      const res = await callback(batch, page);
+      if (res === false) break;
       page += 1;
     }
   }

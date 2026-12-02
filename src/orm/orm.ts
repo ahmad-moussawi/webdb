@@ -172,6 +172,50 @@ export class Repository<
     return this.query().exists();
   }
 
+  public chunk(
+    size: number,
+    callback: (items: Array<InstanceType<TM>>, page: number) => Promise<boolean | void> | boolean | void,
+  ): Promise<void> {
+    return this.query().chunk(size, callback);
+  }
+
+  public chunkById(
+    size: number,
+    callback: (items: Array<InstanceType<TM>>, page: number) => Promise<boolean | void> | boolean | void,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): Promise<void> {
+    return this.query().chunkById(size, callback, column, direction);
+  }
+
+  public chunks(
+    size: number = 500,
+  ): AsyncGenerator<Array<InstanceType<TM>>, void, undefined> {
+    return this.query().chunks(size);
+  }
+
+  public chunksById(
+    size: number = 500,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): AsyncGenerator<Array<InstanceType<TM>>, void, undefined> {
+    return this.query().chunksById(size, column, direction);
+  }
+
+  public lazy(
+    chunkSize: number = 500,
+  ): AsyncGenerator<InstanceType<TM>, void, undefined> {
+    return this.query().lazy(chunkSize);
+  }
+
+  public lazyById(
+    chunkSize: number = 500,
+    column?: ColumnKey<TM>,
+    direction: 'asc' | 'desc' = 'asc',
+  ): AsyncGenerator<InstanceType<TM>, void, undefined> {
+    return this.query().lazyById(chunkSize, column, direction);
+  }
+
   /**
    * Instantiates an unsaved model instance bound to this repository's DB/transaction.
    */
