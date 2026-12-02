@@ -36,7 +36,7 @@ const paidOrders = await db
 class User extends Model.define({
   table: "users",
   columns: {
-    id: col.int32().primaryKey().autoInc(),
+    id: col.ulid().primaryKey().autoUlid(),
     name: col.text().notNull(),
     email: col.text().notNull().unique(),
   },
@@ -481,7 +481,7 @@ const ormSnippets: Record<OrmTab, string> = {
 export class User extends Model.define({
   table: "users",
   columns: {
-    id: col.int32().primaryKey().autoInc(),
+    id: col.ulid().primaryKey().autoUlid(),
     name: col.text().notNull(),
     email: col.text().notNull().unique(),
     role: col.enum(["admin", "member"] as const).default("member"),
@@ -524,7 +524,7 @@ const sub = orm.users
   });
 
 // Dirty-tracked updates or relation writes trigger updates across tabs
-const alice = await orm.users.findOrFail(1);
+const alice = await orm.users.findOrFail(userId);
 alice.name = "Alice M.";
 await alice.save(); // Updates ONLY \`name\` (plus updatedAt if enabled)`,
 };

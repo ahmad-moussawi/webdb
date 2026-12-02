@@ -189,15 +189,15 @@ export default defineConfig({
         text: "Type-Safe ORM",
         items: [
           {
-            text: "Overview & Quick Start",
+            text: "Introduction & Getting Started",
             link: "/orm/",
           },
           {
-            text: "Models, Columns & Schema",
+            text: "Models & Columns",
             link: "/orm/models-and-columns",
           },
           {
-            text: "CRUD, Hooks & Soft Deletes",
+            text: "Creating, Updating & Deleting",
             link: "/orm/crud-and-lifecycle",
           },
           {
@@ -207,6 +207,10 @@ export default defineConfig({
           {
             text: "Relations & Eager Loading",
             link: "/orm/relations",
+          },
+          {
+            text: "Schema Sync & Migrations",
+            link: "/orm/migrations",
           },
           {
             text: "Transactions & Live Queries",

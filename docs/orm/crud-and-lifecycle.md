@@ -1,6 +1,6 @@
-# CRUD, Dirty Tracking, Hooks & Serialization
+# Creating, Updating & Deleting Records
 
-WebDB's ORM exposes a full active-record lifecycle around every model: repositories handle creation, batch inserts, lookups, and upserts, while hydrated `Model` instances track dirty attributes, enforce `.readonly()` fields, and run lifecycle hooks.
+Once your models are defined, repositories on your `orm` handle let you create, batch-insert, find, and upsert records, while fetched `Model` instances track dirty attributes, enforce `.readonly()` fields, handle soft deletes, and run lifecycle hooks.
 
 ---
 
@@ -43,13 +43,13 @@ const bob = rawRow ? orm.users.hydrate(rawRow) : null;
 
 ```typescript
 // Single primary key lookup (returns `null` if not found, ignores soft-deleted rows)
-const user = await orm.users.find(1);
+const user = await orm.users.find(alice.id);
 
 // Throws `ModelNotFoundError` if missing
-const strictUser = await orm.users.findOrFail(1);
+const strictUser = await orm.users.findOrFail(alice.id);
 
 // Batch PK lookup (chunked safely past 5,000 keys; supports Date and composite PKs too)
-const someUsers = await orm.users.findMany([1, 2, 3]);
+const someUsers = await orm.users.findMany([alice.id, bob.id]);
 
 // Fetch all non-deleted records
 const everyone = await orm.users.all();
@@ -133,7 +133,7 @@ await orm.users.upsert(
 Persisted instances snapshot their committed database values, using deep structural equality for `Date`, `Uint8Array`, and JSON objects/arrays (`col.json()`):
 
 ```typescript
-const user = await orm.users.findOrFail(1);
+const user = await orm.users.findOrFail(alice.id);
 
 // Direct property mutation or `.fill()`
 user.name = "Alice Updated";
@@ -260,3 +260,9 @@ All ORM-specific errors extend `OrmError`:
 | `ModelNotFoundError` | `findOrFail()`, `firstOrFail()`, or `refresh()` finds no matching row (includes `.modelName` and optional `.key`) |
 | `RelationNotFoundError` | Calling `repository.relation(instance, name)` or `.with(...)` / `.whereHas(...)` with an undefined relation |
 | `InvalidModelConfigurationError` | Invalid `table` / `columns` / `timestamps` / `softDeletes` setup, unbound `Model` persistence, missing PK, or mutating `.readonly()` fields on persisted models |
+
+---
+
+## Next Steps
+
+- **[Querying, Scopes & Pagination](./querying-and-scopes)** — filter, sort, paginate, and aggregate model records cleanly.

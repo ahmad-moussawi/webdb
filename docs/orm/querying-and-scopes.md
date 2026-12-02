@@ -1,6 +1,6 @@
 # Querying, Scopes, Pagination & Aggregates
 
-Calling `orm.users.query()` (or `orm.users.where(...)` shorthand) creates a typed `ModelQueryBuilder`. Column names in `.where()`, `.orderBy()`, `.pluck()`, `.min()`, `.max()`, `.sum()`, and `.avg()` are statically checked against your model's property names and automatically mapped through `.column("db_name")` and column codecs (`Date`, `boolean`, `enum`, `col.custom`).
+Calling `orm.users.query()` (or `orm.users.where(...)` shorthand) creates a typed `ModelQueryBuilder`. Every column name you pass to `.where()`, `.orderBy()`, `.pluck()`, or aggregate methods is checked against your model's TypeScript properties and automatically mapped through `.column("db_name")` and column codecs (`Date`, `boolean`, `enum`, `col.custom`).
 
 ---
 
@@ -56,7 +56,7 @@ const filtered = await orm.users
 // Automatically chunks past 5,000 items & handles empty arrays natively without throwing
 const team = await orm.users
   .query()
-  .whereIn("id", [1, 2, 3, 4])
+  .whereIn("id", [alice.id, bob.id])
   .whereNotIn("role", ["banned"])
   .get();
 
@@ -124,15 +124,51 @@ console.log(page2.lastPage); // Math.max(1, Math.ceil(total / perPage))
 console.log(page2.hasMore);  // boolean
 ```
 
-### Streaming Batches (`.chunk`)
+### Streaming Large Datasets (`lazyById`, `chunksById`, `lazy`, `chunks`)
 
-Process large result sets in fixed-size batches without holding every row in memory at once; return `false` from the callback to stop early:
+When iterating over thousands of records, avoid loading every row into memory at once. The ORM gives you two streaming styles, both supporting `.with(...)` and `.withCount(...)` per batch:
+
+1. **Keyset Streaming (Recommended): `lazyById()`, `chunksById()`, `chunkById()`**
+   Uses keyset pagination (`WHERE id > lastId ORDER BY id LIMIT chunkSize`) over the B+Tree index—especially fast with monotonic **ULID** or integer primary keys. Unlike `OFFSET`, keyset streaming stays constant-time on deep pages and never skips or duplicates rows if you update or delete records while iterating.
 
 ```typescript
-await orm.posts.query().latest().chunk(250, async (batch, pageNumber) => {
+// Stream one record at a time with eager-loaded author (keyset-paginated in batches of 500)
+for await (const post of orm.posts.query().with({ author: true }).lazyById(500)) {
+  await syncPostToServer(post);
+  if (shouldStop) break; // stops immediately without fetching remaining chunks
+}
+
+// Or iterate batch-by-batch as arrays (e.g., for bulk sync uploads)
+for await (const batch of orm.posts.where("published", "=", false).chunksById(250)) {
   for (const post of batch) {
-    // Process post...
+    await post.update({ published: true }); // Safe: keyset won't skip subsequent rows!
   }
+}
+
+// Callback style (`return false` stops early; optional column & direction args)
+await orm.posts.query().chunkById(
+  250,
+  async (batch, page) => {
+    console.log(`Batch ${page}: ${batch.length} posts`);
+  },
+  "id",
+  "desc",
+);
+```
+
+2. **Ordered Offset Streaming: `lazy()`, `chunks()`, `chunk()`**
+   When you need a custom `.orderBy(...)` column that isn't unique (such as `latest()` or sorting by a secondary score), use `lazy()`, `chunks()`, or `chunk()`:
+
+```typescript
+for await (const post of orm.posts.query().latest().lazy(250)) {
+  console.log(post.title);
+}
+
+for await (const batch of orm.posts.query().latest().chunks(250)) {
+  console.log(batch.length);
+}
+
+await orm.posts.query().latest().chunk(250, async (batch, pageNumber) => {
   if (pageNumber >= 5) return false; // optional early stop
 });
 ```
@@ -144,7 +180,7 @@ await orm.posts.query().latest().chunk(250, async (batch, pageNumber) => {
 ```typescript
 const all = await orm.users.query().get();
 const one = await orm.users.query().where("email", "=", "alice@webdb.dev").first();
-const mustExist = await orm.users.query().where("id", "=", 1).firstOrFail();
+const mustExist = await orm.users.query().where("id", "=", userId).firstOrFail();
 
 const total = await orm.users.query().where("isActive", "=", true).count();
 const any = await orm.users.query().where("role", "=", "admin").exists();
@@ -169,8 +205,8 @@ Define typed scopes on `static readonly scopes` (with or without extra parameter
 export class Post extends Model.define({
   table: "posts",
   columns: {
-    id: col.uuid().primaryKey().autoUuid(),
-    authorId: col.int32().column("author_id").notNull(),
+    id: col.ulid().primaryKey().autoUlid(),
+    authorId: col.ulid().column("author_id").notNull(),
     title: col.text().notNull(),
     published: col.boolean().default(false),
     createdAt: col.timestamp().column("created_at"),
@@ -227,3 +263,9 @@ const stats = await orm.db
   .groupBy("author_id")
   .toArray();
 ```
+
+---
+
+## Next Steps
+
+- **[Relations & Eager Loading](./relations)** — connect models with `HasOne`, `HasMany`, `BelongsTo`, and `BelongsToMany` pivot tables.

@@ -1,6 +1,6 @@
 # Relations, Eager Loading & Pivot Tables
 
-Relations are defined explicitly as methods on your `Model` class using thunk references (`() => TargetModel`) so circular imports never break initialization. There is **no implicit lazy loading**: reading an unloaded relation returns `{}`, while `.with(...)` and `instance.load(...)` narrow `instance.relations` in TypeScript to **only** what you loaded.
+Connect related models using explicit relation methods (`hasOne`, `hasMany`, `belongsTo`, `belongsToMany`). Relations load in batched `WHERE IN` queries when requested via `.with(...)` or `instance.load(...)`, so you never run into accidental N+1 queries and `instance.relations` is always statically typed to the exact relations you loaded.
 
 ---
 
@@ -14,8 +14,13 @@ Relations are defined explicitly as methods on your `Model` class using thunk re
 | `this.belongsToMany(() => Target, { pivotTable, foreignPivotKey, relatedPivotKey, localKey?, relatedKey?, pivotColumns? })` | `BelongsToMany<Target, Pivot>` | Many-to-many through an explicit pivot table |
 
 ```typescript
-export class User extends Model {
-  // ...columns...
+export class User extends Model.define({
+  table: "users",
+  columns: {
+    id: col.ulid().primaryKey().autoUlid(),
+    name: col.text().notNull(),
+  },
+}) {
   public profile(): HasOne<Profile, "userId"> {
     return this.hasOne(() => Profile, { foreignKey: "userId", localKey: "id" });
   }
@@ -71,7 +76,7 @@ await user.posts().createMany([
 ]);
 
 // Save an existing or unsaved child onto the parent (sets foreignKey & saves):
-const draft = orm.posts.make({ authorId: 0, title: "Attached Draft" });
+const draft = orm.posts.make({ authorId: user.id, title: "Attached Draft" });
 await user.posts().save(draft);
 
 // Delete all matching children (respects softDeletes & model delete hooks):
@@ -88,7 +93,7 @@ const post = await orm.posts.findOrFail(postId);
 const author = await post.author().get(); // User | null
 
 // Re-assign foreign key in memory (call `.save()` to persist):
-const bob = await orm.users.findOrFail(2);
+const bob = await orm.users.findOrFail(bobId);
 post.author().associate(bob);
 await post.save();
 
@@ -104,7 +109,7 @@ await post.save();
 Pivot tables declared in `belongsToMany` are automatically created and indexed by `orm.syncSchema()`. Pivot attributes are decoded with their column codecs and exposed on `related.pivot`:
 
 ```typescript
-const user = await orm.users.findOrFail(1);
+const user = await orm.users.findOrFail(userId);
 const adminRole = await orm.roles.where("name", "=", "admin").firstOrFail();
 const editorRole = await orm.roles.where("name", "=", "editor").firstOrFail();
 
@@ -182,7 +187,7 @@ Calling `.with()` multiple times deep-merges the load specifications cleanly.
 ### Loading Relations on Existing Instances (`instance.load()`)
 
 ```typescript
-const user = await orm.users.findOrFail(1);
+const user = await orm.users.findOrFail(userId);
 await user.load({
   profile: true,
   posts: { where: (q) => q.where("published", "=", true) },
@@ -229,3 +234,10 @@ const featured = await orm.users
   .orWhereHas("posts", (q) => q.where("published", "=", true))
   .get();
 ```
+
+---
+
+## Next Steps
+
+- **[Schema Sync & Migrations](./migrations)** — manage tables, indexes, and pivot tables with `syncSchema()` and `@ahmadmoussawi/webdb/migrations`.
+- **[Transactions & Live Queries](./transactions-and-reactivity)** — combine relations with ACID transactions and reactive `.live()` queries.

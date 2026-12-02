@@ -283,6 +283,49 @@ Users frequently open multiple browser tabs of the same web application simultan
 
 ---
 
+## 5. Using Migrations with the ORM (`@ahmadmoussawi/webdb/orm`)
+
+If you use WebDB's optional [Type-Safe ORM](/orm/), you don't have to duplicate column and index definitions inside your initial migrations. Import `toTableDefinition()`, `toIndexDefinitions()`, and `toPivotTableDefinitions()` from `@ahmadmoussawi/webdb/orm` and pass their output directly to `tx`:
+
+```typescript
+import type { Migration } from "@ahmadmoussawi/webdb/migrations";
+import {
+  toTableDefinition,
+  toIndexDefinitions,
+  toPivotTableDefinitions,
+} from "@ahmadmoussawi/webdb/orm";
+import { User, Post, Role } from "./models";
+
+const models = { users: User, posts: Post, roles: Role };
+
+export const initialOrmMigration: Migration = {
+  version: 1,
+  name: "001_initial_orm_schema",
+  async up(tx) {
+    for (const ModelCtor of Object.values(models)) {
+      const { table, columns } = toTableDefinition(ModelCtor);
+      await tx.createTableIfNotExists(table, columns);
+
+      for (const idx of toIndexDefinitions(ModelCtor)) {
+        await tx.createIndexIfNotExists(idx.table, idx.columns, idx.options);
+      }
+    }
+
+    const pivots = toPivotTableDefinitions(models);
+    for (const pivot of pivots.tables) {
+      await tx.createTableIfNotExists(pivot.table, pivot.columns);
+    }
+    for (const idx of pivots.indexes) {
+      await tx.createIndexIfNotExists(idx.table, idx.columns, idx.options);
+    }
+  },
+};
+```
+
+You can also run ORM queries directly against `tx` inside migration backfills via `createOrm(tx, models)`. See the dedicated **[ORM Schema Sync & Migrations](/orm/migrations)** guide for full examples covering `v1` setup, `ALTER TABLE` upgrades, and data backfills.
+
+---
+
 ## Related Guides
 
 - **[ALTER TABLE (`rename`, `addColumn`, `dropColumn`)](./migrations-and-alter-table.md):** Detailed reference for individual table and column modification APIs.

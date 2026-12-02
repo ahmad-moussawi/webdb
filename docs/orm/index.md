@@ -1,56 +1,54 @@
-# Type-Safe ORM (`@ahmadmoussawi/webdb/orm`)
+# Introduction to WebDB ORM (`@ahmadmoussawi/webdb/orm`)
 
-WebDB includes an optional, class-first ORM via the **`@ahmadmoussawi/webdb/orm`** subpath export. Because it lives in its own tree-shakeable entry point, it adds **0 bytes** to your core `@ahmadmoussawi/webdb` bundle unless you import it.
-
-Unlike runtime proxy or decorator ORMs, WebDB's ORM is **zero-magic**:
-
-- **Single-source class definitions**: Extend `Model.define({ table, columns, ... })` (or standalone `defineModel(...)`) so columns are declared once and inferred straight onto class instances—or extend `Model` explicitly with `static readonly columns` + `declare` fields.
-- **No implicit lazy loading**: Eager-loaded relations live in `instance.relations`, statically narrowed to **only** the relations you requested via `.with(...)` or `instance.load(...)`.
-- **No global database singleton**: Every repository, query, transaction, and model instance is explicitly bound to a `WebDB` instance (or transaction handle).
-- **Zero hidden naming guesses**: Table names, foreign keys, camelCase-to-snake_case column mappings, and pivot keys are all explicit—no pluralizer or runtime `Proxy` magic.
+The **WebDB ORM** lets you work with your browser database using clean TypeScript classes instead of raw table rows and manual conversions. It is completely optional (adding **0 bytes** unless you import `@ahmadmoussawi/webdb/orm`) and runs on top of the exact same WebDB database you already use.
 
 ---
 
-## Documentation Guide Map
+## Why Use the ORM?
 
-| Guide | What You'll Learn |
-| :--- | :--- |
-| **[Models, Columns & Schema](./models-and-columns)** | Class definitions, `col.*` builders & casts, modifiers, composite keys, indexes, `syncSchema()`, and migration helpers |
-| **[CRUD, Hooks & Soft Deletes](./crud-and-lifecycle)** | `create`, `createMany`, `make`, `hydrate`, `upsert`, `firstOrCreate`, `updateOrCreate`, dirty tracking, hooks, soft deletes & `toJSON()` |
-| **[Querying, Scopes & Pagination](./querying-and-scopes)** | `ModelQueryBuilder`, filtering, string predicates, scopes, `.paginate()`, `.chunk()`, typed aggregates, and bulk mutations |
-| **[Relations & Eager Loading](./relations)** | `HasOne`, `HasMany`, `BelongsTo`, `BelongsToMany` with pivot columns, batched `.with()`, `.withCount()`, and `.whereHas()` |
-| **[Transactions & Live Queries](./transactions-and-reactivity)** | ACID `orm.transaction()`, nested savepoints, reactive `.live()` & `.liveFirst()`, React/Vue/Angular usage, and search interop |
+If you are building a real application—tasks, notes, customer workspaces, offline forms, or dashboards—the ORM saves you time and prevents everyday mistakes.
+
+### Less Boilerplate, Full Autocomplete
+
+Define a model's shape once and get instant TypeScript autocomplete and type checking across every query, filter, create, and update. Your editor immediately catches misspelled column names and mismatched value types before you ever run the app.
+
+### Natural JavaScript Values
+
+Read and write real `Date`, `boolean`, JSON objects, and enums directly in your application code. You never have to convert `1`/`0`, epoch timestamps, or `JSON.stringify` strings back and forth by hand.
+
+### Built-in Relationships
+
+Link related models together through clear methods like `user.posts()`, `post.author()`, and `user.roles()`, then load nested data in a single clean call instead of writing manual lookup loops.
+
+### Effortless Updates
+
+Edit properties directly on a fetched object—like `user.name = "Maya"`—and call `await user.save()`. WebDB automatically tracks what changed and writes only the updated columns back to the database.
+
+### Reactive UI Out of the Box
+
+Subscribe to ORM queries with `.live()` so your components refresh whenever a model or any of its related tables change—even across open browser tabs.
+
+### Seamless Escape Hatches
+
+Using the ORM never locks you out of lower-level APIs. Whenever you need raw SQL-style aggregations or custom queries, the underlying `WebDB` instance is always available on `orm.db`.
 
 ---
 
-## End-to-End Quick Start
+## A Simple First Example
 
-Here is a complete, runnable example covering model definition, schema sync, inserts, eager loading, dirty-tracked updates, and live subscriptions:
+Here is what using the ORM feels like in practice:
 
 ```typescript
 import { WebDB, WasmEngine, IdbStorage } from "@ahmadmoussawi/webdb";
-import {
-  Model,
-  col,
-  createOrm,
-  type HasMany,
-  type BelongsTo,
-} from "@ahmadmoussawi/webdb/orm";
+import { Model, col, createOrm, type HasMany, type BelongsTo } from "@ahmadmoussawi/webdb/orm";
 
-// 1. Define models once with `Model.define()` — all column types infer automatically
-export class User extends Model.define({
+// 1. Define your models
+class User extends Model.define({
   table: "users",
   columns: {
-    id: col.int32().primaryKey().autoInc(),
+    id: col.ulid().primaryKey().autoUlid(),
     name: col.text().notNull(),
-    email: col.text().notNull().unique(),
-    isActive: col.boolean().column("is_active").default(true),
-    createdAt: col.timestamp().column("created_at"),
-    updatedAt: col.timestamp().column("updated_at"),
-  },
-  timestamps: {
-    createdAt: "createdAt",
-    updatedAt: "updatedAt",
+    active: col.boolean().default(true),
   },
 }) {
   public posts(): HasMany<Post, "authorId"> {
@@ -58,87 +56,117 @@ export class User extends Model.define({
   }
 }
 
-export class Post extends Model.define({
+class Post extends Model.define({
   table: "posts",
   columns: {
-    id: col.uuid().primaryKey().autoUuid(),
-    authorId: col.int32().column("author_id").notNull().indexed(),
+    id: col.ulid().primaryKey().autoUlid(),
+    authorId: col.ulid().notNull(),
     title: col.text().notNull(),
     published: col.boolean().default(false),
-    createdAt: col.timestamp().column("created_at"),
   },
-  timestamps: { createdAt: "createdAt" },
 }) {
   public author(): BelongsTo<User> {
     return this.belongsTo(() => User, { foreignKey: "authorId", ownerKey: "id" });
   }
 }
 
-// 2. Open WebDB & create the typed ORM instance
+// 2. Connect to WebDB and create tables
 const db = await WebDB.open({
-  name: "blog_app",
+  name: "my_app",
   engine: new WasmEngine(),
-  storage: new IdbStorage("blog_app"),
+  storage: new IdbStorage("my_app"),
 });
 
-export const orm = createOrm(db, { users: User, posts: Post });
+const orm = createOrm(db, { users: User, posts: Post });
 await orm.syncSchema();
 
-// 3. Create & relate records
-const alice = await orm.users.create({
-  name: "Alice",
-  email: "alice@webdb.dev",
-});
+// 3. Create & connect data
+const alice = await orm.users.create({ name: "Alice" });
+await alice.posts().create({ title: "Hello Browser DB!", published: true });
 
-await alice.posts().createMany([
-  { title: "Local-First Architecture", published: true },
-  { title: "Draft Notes", published: false },
-]);
+// 4. Query with related records already attached
+const authors = await orm.users.query().where("active", "=", true).with({ posts: true }).get();
+console.log(authors[0].name);                       // "Alice"
+console.log(authors[0].relations.posts[0].title);   // "Hello Browser DB!"
 
-// 4. Query with compile-time narrowed eager loading & counts
-const authors = await orm.users
-  .query()
-  .where("isActive", "=", true)
-  .with({
-    posts: {
-      where: (q) => q.where("published", "=", true),
-      orderBy: { column: "createdAt", direction: "desc" },
-    },
-  })
-  .withCount({ posts: true })
-  .get();
-
-console.log(authors[0].relations.posts[0].title); // "Local-First Architecture"
-console.log(authors[0].counts.posts);             // 2
-
-// 5. Dirty-tracked save (updates only changed columns + updatedAt)
+// 5. Edit & save changes naturally
 alice.name = "Alice M.";
 await alice.save();
-
-// 6. Subscribe to reactive updates (parent or child table writes trigger refresh)
-const sub = orm.users
-  .query()
-  .with({ posts: true })
-  .live((users) => {
-    console.log("Users refreshed:", users.length);
-  });
-
-// Later, clean up the subscription:
-sub.destroy();
 ```
 
 ---
 
-## Modular Tree-Shakeable Imports
+## ORM vs. Core Query Builder
 
-You can combine `@ahmadmoussawi/webdb/orm` with `/slim`, `/core/*`, and `/storage/*` subpath exports to keep your bundle minimal:
+You can use WebDB's core Query Builder on its own, use the ORM everywhere, or mix both in the same app. The core Query Builder gives you lightweight, direct access to plain row objects and raw database primitives (`1`/`0`, epoch timestamps, and raw strings), making it ideal for reporting queries, bulk imports, or minimal bundles.
 
-```typescript
-import { WebDB } from "@ahmadmoussawi/webdb/slim";
-import { WasmEngine } from "@ahmadmoussawi/webdb/core/wasm"; // or @ahmadmoussawi/webdb/core/js
-import { IdbStorage } from "@ahmadmoussawi/webdb/storage/idb"; // or OpfsStorage / MemoryStorage
-import { Model, col, createOrm } from "@ahmadmoussawi/webdb/orm";
+The ORM layers typed `Model` classes on top of those same tables. Instead of manually converting values, joining and grouping rows, or writing explicit update filters every time, you work with natural JavaScript types (`boolean`, `Date`, typed JSON, and enums), load connected records in one call via `.with(...)`, and save changes by editing properties directly on an instance.
+
+### Side-by-Side: The Same Task Both Ways
+
+::: code-group
+
+```typescript [With the ORM]
+// Fetch active users with their published posts
+const authors = await orm.users
+  .query()
+  .where("active", "=", true)
+  .with({ posts: { where: (q) => q.where("published", "=", true) } })
+  .get();
+
+// Update the first user
+authors[0].name = "Alice M.";
+await authors[0].save();
 ```
 
-> [!TIP]
-> The ORM works identically across both `WasmEngine` and `JsEngine`, as well as `IdbStorage`, `OpfsStorage`, `MemoryStorage`, and `NodeFsStorage`. See [Storage Backends & Config](/guides/storage-and-configuration) for runtime details.
+```typescript [With the Core Query Builder]
+// Fetch active users, then query and attach their published posts
+const activeUsers = await db.from("users").where("active", "=", 1).toArray();
+const posts = await db
+  .from("posts")
+  .whereIn("authorId", activeUsers.map((u) => u.id))
+  .where("published", "=", 1)
+  .toArray();
+
+// Update the first user
+await db.from("users").where("id", "=", activeUsers[0].id).update({ name: "Alice M." });
+```
+
+:::
+
+### Which One Should You Pick?
+
+#### When to Start with the ORM
+
+Choose the ORM when your app revolves around domain objects like `User`, `Todo`, `Project`, `Invoice`, or `Message`—especially when records have relationships, dates, booleans, JSON settings, or interactive edit forms.
+
+#### When to Use the Core Query Builder
+
+Reach for `db.from(...)` when building reporting tables, running `GROUP BY` and `SUM` analytics across large datasets, importing bulk data, or keeping bundle size as small as possible.
+
+#### Mixing Both in One App
+
+You never have to commit to only one style. Because `orm.db` exposes the underlying `WebDB` instance directly, you can use clean ORM models for everyday app logic and drop down to `orm.db.from(...)` for custom reporting or raw SQL queries in the same codebase.
+
+---
+
+## Growing into Production (Migrations)
+
+When starting out, `await orm.syncSchema()` creates all of your model tables and indexes automatically in one line.
+
+Once your app is live and your models change between releases—adding new columns, renaming fields, or backfilling existing user data—your model definitions plug directly into WebDB's transactional migration system (`@ahmadmoussawi/webdb/migrations`). See **[Schema Sync & Migrations](./migrations)** to learn how they work together.
+
+---
+
+## Explore the Guides
+
+Follow the guides in order, or jump to the feature you need:
+
+| Guide | What You'll Learn |
+| :--- | :--- |
+| **1. [Models & Columns](./models-and-columns)** | Column types (`Date`, booleans, JSON, enums, UUID/ULID), modifiers, and custom classes |
+| **2. [Creating, Updating & Deleting](./crud-and-lifecycle)** | Saving records, upserts, dirty tracking, soft deletes, and automatic hooks |
+| **3. [Querying, Scopes & Pagination](./querying-and-scopes)** | Filtering, search helpers, sorting, `.paginate()`, aggregates, and reusable scopes |
+| **4. [Relations & Eager Loading](./relations)** | One-to-one, one-to-many, many-to-many pivot tables, `.with()`, and `.whereHas()` |
+| **5. [Schema Sync & Migrations](./migrations)** | Quick setup with `syncSchema()` and upgrading shipped schemas with `Migrator` |
+| **6. [Transactions & Live Queries](./transactions-and-reactivity)** | Atomic multi-step writes, reactive `.live()` queries, and React / Vue / Angular usage |

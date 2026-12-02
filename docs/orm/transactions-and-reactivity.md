@@ -1,6 +1,6 @@
 # Transactions, Live Queries & Frameworks
 
-Because `@ahmadmoussawi/webdb/orm` binds explicitly to a `WebDB` instance rather than a global singleton, ACID transactions, nested savepoints, cross-tab reactive queries, and full-text search interop all compose cleanly.
+Because `@ahmadmoussawi/webdb/orm` binds explicitly to a `WebDB` instance (or transaction lease), ACID transactions, nested savepoints, cross-tab reactive queries, and full-text search all compose cleanly in the same app.
 
 ---
 
@@ -72,7 +72,7 @@ const controller = orm.users
 
 // Watch a single model instance
 const profileLive = orm.users
-  .where("id", "=", 1)
+  .where("id", "=", userId)
   .with({ profile: true })
   .liveFirst((user) => {
     renderProfile(user);
