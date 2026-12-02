@@ -4,6 +4,7 @@ import { MemoryStorage } from '@ahmadmoussawi/webdb/storage/memory';
 import { Migrator, type Migration } from '../src/migrations/index.js';
 import {
   Model,
+  defineModel,
   col,
   createOrm,
   toTableDefinition,
@@ -1130,5 +1131,114 @@ describe('WebDB ORM Core (@ahmadmoussawi/webdb/orm)', () => {
     const created = await orm.items.create({ name: 'FromDist' });
     expect(created.id).toBe(1);
     expect((await orm.items.findOrFail(1)).name).toBe('FromDist');
+  });
+
+  it('supports single-source Model.define() and standalone defineModel() with inferred types and readonly checks', async () => {
+    class Account extends Model.define({
+      table: 'accounts',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        externalId: col.uuid().column('external_id').autoUuid().readonly(),
+        email: col.text().notNull().unique(),
+        displayName: col.text().column('display_name').notNull(),
+        isActive: col.boolean().column('is_active').default(true),
+        meta: col.json<{ plan: string }>().nullable(),
+        createdAt: col.timestamp().column('created_at'),
+        updatedAt: col.timestamp().column('updated_at'),
+        deletedAt: col.timestamp().column('deleted_at').nullable(),
+      },
+      indexes: [{ columns: ['isActive', 'email'], name: 'idx_accounts_active_email' }],
+      timestamps: { createdAt: 'createdAt', updatedAt: 'updatedAt' },
+      softDeletes: 'deletedAt',
+      hooks: {
+        beforeCreate: (acc) => {
+          acc.email = acc.email.trim().toLowerCase();
+        },
+      },
+    }) {
+      static readonly scopes: {
+        active: (q: ModelQueryBuilder<typeof Account>) => void;
+      } = {
+        active: (q) => q.where('isActive', '=', true),
+      };
+
+      public get label(): string {
+        return `${this.displayName} <${this.email}>`;
+      }
+    }
+
+    const Tag = defineModel({
+      table: 'tags',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        slug: col.text().notNull().unique(),
+      },
+      hooks: {
+        beforeCreate: (tag) => {
+          tag.slug = tag.slug.trim().toLowerCase();
+        },
+      },
+    });
+
+    const db = await setupDb('orm_model_define');
+    const orm = createOrm(db, { accounts: Account, tags: Tag });
+    await orm.syncSchema();
+
+    const acc = await orm.accounts.create({
+      email: '  ALICE@WebDB.dev  ',
+      displayName: 'Alice',
+      meta: { plan: 'pro' },
+    });
+
+    expect(acc instanceof Model).toBe(true);
+    expect(acc instanceof Account).toBe(true);
+    expect(acc.id).toBe(1);
+    expect(acc.email).toBe('alice@webdb.dev');
+    expect(acc.isActive).toBe(true);
+    expect(acc.externalId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(acc.createdAt).toBeInstanceOf(Date);
+    expect(acc.deletedAt).toBeNull();
+    expect(acc.label).toBe('Alice <alice@webdb.dev>');
+
+    // Dirty tracking & update
+    acc.displayName = 'Alice M.';
+    expect(acc.isDirty('displayName')).toBe(true);
+    await acc.save();
+    expect(acc.wasChanged('displayName')).toBe(true);
+
+    await acc.update({ meta: { plan: 'team' } });
+    expect((await orm.accounts.findOrFail(acc.id)).meta).toEqual({ plan: 'team' });
+
+    // Scopes & soft deletes
+    expect((await orm.accounts.query().scope('active').get()).length).toBe(1);
+    await acc.delete();
+    expect(await orm.accounts.find(acc.id)).toBeNull();
+    expect((await orm.accounts.query().withTrashed().get()).length).toBe(1);
+    await acc.restore();
+    expect((await orm.accounts.findOrFail(acc.id)).deletedAt).toBeNull();
+
+    // Serialization
+    expect(acc.toObject().displayName).toBe('Alice M.');
+    expect(JSON.parse(JSON.stringify(acc)).email).toBe('alice@webdb.dev');
+
+    // Standalone defineModel
+    const tag = await orm.tags.create({ slug: '  Local-First ' });
+    expect(tag.id).toBe(1);
+    expect(tag.slug).toBe('local-first');
+    expect(tag instanceof Model).toBe(true);
+
+    // Compile-time checks: `.readonly()` and invalid config column names are caught by TS
+    // @ts-expect-error `externalId` is marked `.readonly()`
+    void (() => { acc.externalId = 'other'; });
+    // @ts-expect-error `.update()` excludes `.readonly()` fields
+    void (() => acc.update({ externalId: 'other' }));
+    // @ts-expect-error `.fill()` excludes `.readonly()` fields
+    void (() => acc.fill({ externalId: 'other' }));
+    // @ts-expect-error invalid timestamps key caught at compile time
+    void (() => Model.define({ table: 'bad_ts', columns: { id: col.int32().primaryKey() }, timestamps: { createdAt: 'missing' } }));
+    // @ts-expect-error invalid softDeletes key caught at compile time
+    void (() => Model.define({ table: 'bad_sd', columns: { id: col.int32().primaryKey() }, softDeletes: 'missing' }));
+    // @ts-expect-error invalid index column key caught at compile time
+    void (() => Model.define({ table: 'bad_idx', columns: { id: col.int32().primaryKey() }, indexes: [{ columns: ['missing'] }] }));
   });
 });

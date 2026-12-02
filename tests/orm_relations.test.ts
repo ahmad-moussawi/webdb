@@ -849,4 +849,129 @@ describe('WebDB ORM Relations & Eager Loading (@ahmadmoussawi/webdb/orm)', () =>
     // @ts-expect-error relation query builder checks column value types
     void (() => alice.posts().where('published', '=', 'not-boolean'));
   });
+
+  it('supports relations, eager loading, pivot columns, and live() on Model.define() classes', async () => {
+    class DefUser extends Model.define({
+      table: 'def_users',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        name: col.text().notNull(),
+      },
+    }) {
+      public profile(): HasOne<DefProfile, 'userId'> {
+        return this.hasOne(() => DefProfile, { foreignKey: 'userId', localKey: 'id' });
+      }
+      public posts(): HasMany<DefPost, 'authorId'> {
+        return this.hasMany(() => DefPost, { foreignKey: 'authorId', localKey: 'id' });
+      }
+      public roles(): BelongsToMany<DefRole, { grantedAt: Date }> {
+        return this.belongsToMany(() => DefRole, {
+          pivotTable: 'def_role_user',
+          foreignPivotKey: 'user_id',
+          relatedPivotKey: 'role_id',
+          pivotColumns: {
+            grantedAt: col.timestamp().column('granted_at').default(() => new Date()),
+          },
+        });
+      }
+    }
+
+    class DefProfile extends Model.define({
+      table: 'def_profiles',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        userId: col.int32().column('user_id').notNull().unique(),
+        bio: col.text().notNull(),
+      },
+    }) {
+      public user(): BelongsTo<DefUser> {
+        return this.belongsTo(() => DefUser, { foreignKey: 'userId', ownerKey: 'id' });
+      }
+    }
+
+    class DefPost extends Model.define({
+      table: 'def_posts',
+      columns: {
+        id: col.uuid().primaryKey().autoUuid(),
+        authorId: col.int32().column('author_id').notNull().indexed(),
+        title: col.text().notNull(),
+        published: col.boolean().default(false),
+      },
+    }) {
+      public author(): BelongsTo<DefUser> {
+        return this.belongsTo(() => DefUser, { foreignKey: 'authorId', ownerKey: 'id' });
+      }
+    }
+
+    class DefRole extends Model.define({
+      table: 'def_roles',
+      columns: {
+        id: col.int32().primaryKey().autoInc(),
+        name: col.text().notNull().unique(),
+      },
+    }) {}
+
+    const db = await WebDB.open({
+      name: `orm_def_rel_${Math.random().toString(36).slice(2)}`,
+      engine: testEngine(),
+      storage: new MemoryStorage(),
+    });
+    const orm = createOrm(db, {
+      users: DefUser,
+      profiles: DefProfile,
+      posts: DefPost,
+      roles: DefRole,
+    });
+    await orm.syncSchema();
+
+    const user = await orm.users.create({ name: 'Maya' });
+    const admin = await orm.roles.create({ name: 'admin' });
+    await user.profile().create({ bio: 'Defined once' });
+    await user.posts().createMany([
+      { title: 'First', published: true },
+      { title: 'Draft', published: false },
+    ]);
+    await user.roles().attach({ [admin.id]: { grantedAt: new Date(1700000000000) } });
+
+    const snapshots: number[] = [];
+    const liveCtrl = orm.users
+      .query()
+      .whereHas('posts', (q) => q.where('published', '=', true))
+      .with({
+        profile: true,
+        posts: { where: (q) => q.where('published', '=', true) },
+        roles: true,
+      })
+      .withCount({ posts: true })
+      .live((rows) => {
+        snapshots.push(rows.reduce((acc, r) => acc + r.relations.posts.length, 0));
+      });
+
+    await waitForCondition(() => snapshots.length >= 1);
+    expect(snapshots[snapshots.length - 1]).toBe(1);
+
+    const results = await orm.users
+      .query()
+      .whereHas('posts', (q) => q.where('published', '=', true))
+      .with({
+        profile: true,
+        posts: { where: (q) => q.where('published', '=', true) },
+        roles: true,
+      })
+      .withCount({ posts: true })
+      .get();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].relations.profile?.bio).toBe('Defined once');
+    expect(results[0].relations.posts).toHaveLength(1);
+    expect(results[0].relations.roles[0].pivot.grantedAt.getTime()).toBe(1700000000000);
+    expect(results[0].counts.posts).toBe(2);
+
+    // @ts-expect-error `author` is on DefPost, not DefUser; unloaded/unknown relation denied
+    void results[0].relations.nonexistent;
+
+    await user.posts().create({ title: 'Second', published: true });
+    await waitForCondition(() => snapshots[snapshots.length - 1] === 2);
+    liveCtrl.destroy();
+  });
 });

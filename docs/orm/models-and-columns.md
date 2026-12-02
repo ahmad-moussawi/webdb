@@ -1,14 +1,17 @@
 # Models, Columns & Schema Sync
 
-Every ORM model is a plain TypeScript class extending `Model`. Schema metadata, column codecs, indexes, timestamps, soft deletes, scopes, and lifecycle hooks all live explicitly on the class.
+Every ORM model is a plain TypeScript class backed by `Model`. You can define columns once with `Model.define({ ... })` (or standalone `defineModel({ ... })`) so instance properties, `readonly` modifiers, nullability, and key validation are inferred automatically—or extend `Model` directly with explicit `static readonly` + `declare` fields.
 
 ---
 
-## 1. Anatomy of a Model Class
+## 1. Defining Models (`Model.define()` & `defineModel()`)
+
+Extending `Model.define({ ... })` gives you a single source of truth for columns while keeping relations, scopes, getters, and methods inside the class body:
 
 ```typescript
 import {
   Model,
+  defineModel,
   col,
   type HasOne,
   type HasMany,
@@ -17,10 +20,9 @@ import {
   type ModelQueryBuilder,
 } from "@ahmadmoussawi/webdb/orm";
 
-export class User extends Model {
-  static readonly table = "users";
-
-  static readonly columns = {
+export class User extends Model.define({
+  table: "users",
+  columns: {
     id: col.int32().primaryKey().autoInc(),
     externalId: col.uuid().column("external_id").autoUuid().readonly(),
     name: col.text().notNull(),
@@ -32,21 +34,28 @@ export class User extends Model {
     createdAt: col.timestamp().column("created_at"),
     updatedAt: col.timestamp().column("updated_at"),
     deletedAt: col.timestamp().column("deleted_at").nullable(),
-  };
-
-  // Optional secondary & unique composite indexes
-  static readonly indexes = [
+  },
+  // Secondary & unique composite indexes (column names checked at compile time)
+  indexes: [
     { columns: ["role", "isActive"], name: "idx_users_role_active" },
-  ] as const;
-
-  // Optional auto-managed timestamp properties (names match `columns` keys)
-  static readonly timestamps = {
+  ],
+  // Auto-managed timestamp keys (checked against `columns`)
+  timestamps: {
     createdAt: "createdAt",
     updatedAt: "updatedAt",
-  } as const;
-
-  // Optional soft-delete timestamp property (must be nullable in `columns`)
-  static readonly softDeletes = "deletedAt" as const;
+  },
+  // Soft-delete timestamp key (checked against `columns`)
+  softDeletes: "deletedAt",
+  // Lifecycle hooks (`user` is already fully typed from `columns`)
+  hooks: {
+    beforeCreate: (user) => {
+      user.email = user.email.toLowerCase();
+    },
+  },
+}) {
+  // Zero `declare` lines needed:
+  // `this.id: number`, `readonly this.externalId: string`, `this.meta: ... | null`
+  // are all inferred automatically from `columns`.
 
   // Optional reusable query scopes
   static readonly scopes: {
@@ -56,26 +65,6 @@ export class User extends Model {
     active: (q) => q.where("isActive", "=", true),
     byRole: (q, role) => q.where("role", "=", role),
   };
-
-  // Optional lifecycle hooks
-  static readonly hooks = {
-    beforeCreate: (user: User) => {
-      user.email = user.email.toLowerCase();
-    },
-  };
-
-  // Explicit `declare` properties (must match `columns` keys & types)
-  declare id: number;
-  declare readonly externalId: string;
-  declare name: string;
-  declare email: string;
-  declare passwordHash: string;
-  declare isActive: boolean;
-  declare role: "admin" | "member";
-  declare meta: { bio?: string; tags?: string[] } | null;
-  declare createdAt: Date;
-  declare updatedAt: Date;
-  declare deletedAt: Date | null;
 
   // Explicit relation methods
   public profile(): HasOne<Profile, "userId"> {
@@ -102,17 +91,47 @@ export class User extends Model {
     return `${this.name} <${this.email}>`;
   }
 }
+
+// For simple lookup/pivot entities with no custom methods or relations,
+// `defineModel(...)` works standalone without subclassing:
+export const Tag = defineModel({
+  table: "tags",
+  columns: {
+    id: col.int32().primaryKey().autoInc(),
+    slug: col.text().notNull().unique(),
+  },
+});
+```
+
+### Explicit Class Syntax (`extends Model` + `declare`) & Drift Checks
+
+Prefer keeping every static property written directly on the class body (or need to attach properties programmatically before `createOrm()`)? Extending `Model` directly is 100% equivalent:
+
+```typescript
+export class Profile extends Model {
+  static readonly table = "profiles";
+  static readonly columns = {
+    id: col.int32().primaryKey().autoInc(),
+    userId: col.int32().column("user_id").notNull().unique(),
+    bio: col.text().notNull(),
+  };
+
+  declare id: number;
+  declare userId: number;
+  declare bio: string;
+
+  public user(): BelongsTo<User> {
+    return this.belongsTo(() => User, { foreignKey: "userId", ownerKey: "id" });
+  }
+}
 ```
 
 > [!IMPORTANT]
-> Always use `declare` for column fields (`declare name: string;`), **never** definite assignment (`public name!: string;`). With `target: ESNext` / `useDefineForClassFields: true`, uninitialized class fields emit `this.name = undefined` after `super()`, overwriting hydrated values at construction time.
+> When extending `Model` directly, always use `declare` for column fields (`declare bio: string;`), **never** definite assignment (`public bio!: string;`). With `target: ESNext` / `useDefineForClassFields: true`, uninitialized class fields emit `this.bio = undefined` after `super()`, overwriting hydrated values at construction time.
 
-### Compile-Time Drift Detection
-
-When you pass your models to `createOrm(db, { users: User })`, TypeScript runs a structural check (`ValidModelConstructor`):
+When you pass explicit `Model` subclasses to `createOrm(db, { profiles: Profile })`, TypeScript runs a compile-time parity check (`ValidModelConstructor`):
 - Every key in `static readonly columns` must exist on the class instance with a matching type (including `| null` for `.nullable()` columns).
-- Every non-method `Model`-defined data field must appear in `static readonly columns` (or be a getter/helper).
-- Marking a `.readonly()` column with `declare readonly` on the class prevents both `instance.update({ externalId: ... })` and direct TS assignment.
+- Marking a `.readonly()` column with `declare readonly` prevents both `instance.update({ ... })` and direct TS assignment.
 
 ---
 

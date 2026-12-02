@@ -4,8 +4,7 @@ WebDB includes an optional, class-first ORM via the **`@ahmadmoussawi/webdb/orm`
 
 Unlike runtime proxy or decorator ORMs, WebDB's ORM is **zero-magic**:
 
-- **Class-first definitions**: Models extend `Model` and declare `static readonly table`, `static readonly columns`, explicit `declare` TypeScript properties, and explicit relation methods (`hasOne`, `hasMany`, `belongsTo`, `belongsToMany`).
-- **Compile-time drift detection**: `createOrm(db, models)` statically rejects models whose declared properties disagree with `static readonly columns` (missing keys, extra columns, wrong types, or mismatched nullability).
+- **Single-source class definitions**: Extend `Model.define({ table, columns, ... })` (or standalone `defineModel(...)`) so columns are declared once and inferred straight onto class instances—or extend `Model` explicitly with `static readonly columns` + `declare` fields.
 - **No implicit lazy loading**: Eager-loaded relations live in `instance.relations`, statically narrowed to **only** the relations you requested via `.with(...)` or `instance.load(...)`.
 - **No global database singleton**: Every repository, query, transaction, and model instance is explicitly bound to a `WebDB` instance (or transaction handle).
 - **Zero hidden naming guesses**: Table names, foreign keys, camelCase-to-snake_case column mappings, and pivot keys are all explicit—no pluralizer or runtime `Proxy` magic.
@@ -38,53 +37,38 @@ import {
   type BelongsTo,
 } from "@ahmadmoussawi/webdb/orm";
 
-// 1. Define models with explicit columns, TS properties & relations
-export class User extends Model {
-  static readonly table = "users";
-  static readonly columns = {
+// 1. Define models once with `Model.define()` — all column types infer automatically
+export class User extends Model.define({
+  table: "users",
+  columns: {
     id: col.int32().primaryKey().autoInc(),
     name: col.text().notNull(),
     email: col.text().notNull().unique(),
     isActive: col.boolean().column("is_active").default(true),
     createdAt: col.timestamp().column("created_at"),
     updatedAt: col.timestamp().column("updated_at"),
-  };
-
-  static readonly timestamps = {
+  },
+  timestamps: {
     createdAt: "createdAt",
     updatedAt: "updatedAt",
-  } as const;
-
-  declare id: number;
-  declare name: string;
-  declare email: string;
-  declare isActive: boolean;
-  declare createdAt: Date;
-  declare updatedAt: Date;
-
+  },
+}) {
   public posts(): HasMany<Post, "authorId"> {
     return this.hasMany(() => Post, { foreignKey: "authorId", localKey: "id" });
   }
 }
 
-export class Post extends Model {
-  static readonly table = "posts";
-  static readonly columns = {
+export class Post extends Model.define({
+  table: "posts",
+  columns: {
     id: col.uuid().primaryKey().autoUuid(),
     authorId: col.int32().column("author_id").notNull().indexed(),
     title: col.text().notNull(),
     published: col.boolean().default(false),
     createdAt: col.timestamp().column("created_at"),
-  };
-
-  static readonly timestamps = { createdAt: "createdAt" } as const;
-
-  declare id: string;
-  declare authorId: number;
-  declare title: string;
-  declare published: boolean;
-  declare createdAt: Date;
-
+  },
+  timestamps: { createdAt: "createdAt" },
+}) {
   public author(): BelongsTo<User> {
     return this.belongsTo(() => User, { foreignKey: "authorId", ownerKey: "id" });
   }

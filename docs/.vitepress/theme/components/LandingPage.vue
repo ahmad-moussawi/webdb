@@ -33,16 +33,14 @@ const paidOrders = await db
 
   orm: `import { Model, col, createOrm, type HasMany } from "@ahmadmoussawi/webdb/orm";
 
-class User extends Model {
-  static readonly table = "users";
-  static readonly columns = {
+class User extends Model.define({
+  table: "users",
+  columns: {
     id: col.int32().primaryKey().autoInc(),
     name: col.text().notNull(),
     email: col.text().notNull().unique(),
-  };
-  declare id: number;
-  declare name: string;
-  declare email: string;
+  },
+}) {
   public posts(): HasMany<Post, "authorId"> {
     return this.hasMany(() => Post, { foreignKey: "authorId", localKey: "id" });
   }
@@ -238,7 +236,7 @@ function highlightCode(code: string): string {
 
   // 6. Function calls
   html = html.replace(
-    /\b(createTable|createIndex|alterTable|addColumn|from|where|whereNotNull|orderBy|limit|toArray|first|transaction|insert|insertMany|update|open|useLiveQuery|useLiveQueryData|liveQuerySignal|liveQuery\$|liveQuery|live|liveFirst|join|select|sum|count|groupBy|having|ref|signal|injectWebDB|useWebDB|provideWebDB|randomUUID|catch|renderOrders|readPages|writePages|fetch|arrayBuffer|subarray|registerFunction|registerBatchedFunction|createSearchIndex|buildQuery|NumberFormat|onBeforeCommit|coalesced|exportBinary|defineMigration|int32|int64|float64|text|uuid|ulid|boolean|timestamp|json|enum|primaryKey|autoInc|autoUuid|autoUlid|notNull|nullable|default|unique|indexed|column|hidden|hasOne|hasMany|belongsTo|belongsToMany|createOrm|syncSchema|with|withCount|whereHas|query|get|create|save|destroy|sync|whereIn|findOrFail)\b(?=\()/g,
+    /\b(createTable|createIndex|alterTable|addColumn|from|where|whereNotNull|orderBy|limit|toArray|first|transaction|insert|insertMany|update|open|useLiveQuery|useLiveQueryData|liveQuerySignal|liveQuery\$|liveQuery|live|liveFirst|join|select|sum|count|groupBy|having|ref|signal|injectWebDB|useWebDB|provideWebDB|randomUUID|catch|renderOrders|readPages|writePages|fetch|arrayBuffer|subarray|registerFunction|registerBatchedFunction|createSearchIndex|buildQuery|NumberFormat|onBeforeCommit|coalesced|exportBinary|defineMigration|define|defineModel|int32|int64|float64|text|uuid|ulid|boolean|timestamp|json|enum|primaryKey|autoInc|autoUuid|autoUlid|notNull|nullable|default|unique|indexed|column|hidden|hasOne|hasMany|belongsTo|belongsToMany|createOrm|syncSchema|with|withCount|whereHas|query|get|create|save|destroy|sync|whereIn|findOrFail)\b(?=\()/g,
     (m) => saveToken(`<span class="hl-fn">${m}</span>`),
   );
 
@@ -480,24 +478,18 @@ const activeOrmTab = ref<OrmTab>("models");
 const ormSnippets: Record<OrmTab, string> = {
   models: `import { Model, col, createOrm, type HasMany } from "@ahmadmoussawi/webdb/orm";
 
-export class User extends Model {
-  static readonly table = "users";
-  static readonly columns = {
+export class User extends Model.define({
+  table: "users",
+  columns: {
     id: col.int32().primaryKey().autoInc(),
     name: col.text().notNull(),
     email: col.text().notNull().unique(),
     role: col.enum(["admin", "member"] as const).default("member"),
     createdAt: col.timestamp().column("created_at"),
-  };
-  static readonly timestamps = { createdAt: "createdAt" } as const;
-
-  // Explicit \`declare\` properties match \`columns\` at compile time
-  declare id: number;
-  declare name: string;
-  declare email: string;
-  declare role: "admin" | "member";
-  declare createdAt: Date;
-
+  },
+  timestamps: { createdAt: "createdAt" },
+}) {
+  // Columns infer straight onto \`this\` with zero duplicate \`declare\` lines
   public posts(): HasMany<Post, "authorId"> {
     return this.hasMany(() => Post, { foreignKey: "authorId", localKey: "id" });
   }
@@ -3084,8 +3076,8 @@ const renderedMigrationCode = computed(() =>
             </h2>
             <p class="section-subtitle">
               Prefer structured domain classes over raw row objects? Define
-              columns, relations, scopes, and hooks directly inside
-              <code>Model</code> subclasses—with compile-time parity checks and
+              columns once with <code>Model.define()</code> alongside your
+              relations, scopes, and hooks—with full type inference and
               <strong>0 bytes</strong> added unless imported.
             </p>
           </div>
@@ -3094,9 +3086,9 @@ const renderedMigrationCode = computed(() =>
             <li class="split-point">
               <span class="point-badge badge-violet" aria-hidden="true">✓</span>
               <div>
-                <strong>Zero-magic compile-time safety:</strong> no proxies, no
-                decorators, no implicit pluralization, and static drift detection
-                between <code>columns</code> and <code>declare</code> fields.
+                <strong>Single-source compile-time safety:</strong> no proxies,
+                no decorators, and zero duplicate <code>declare</code> fields
+                via <code>Model.define()</code> (or explicit drift-checked classes).
               </div>
             </li>
             <li class="split-point">

@@ -166,16 +166,16 @@ const latest   = await orm.posts.query().max("createdAt");    // Date | null
 Define typed scopes on `static readonly scopes` (with or without extra parameters) and invoke them cleanly with `.scope(...)`:
 
 ```typescript
-export class Post extends Model {
-  static readonly table = "posts";
-  static readonly columns = {
+export class Post extends Model.define({
+  table: "posts",
+  columns: {
     id: col.uuid().primaryKey().autoUuid(),
     authorId: col.int32().column("author_id").notNull(),
     title: col.text().notNull(),
     published: col.boolean().default(false),
     createdAt: col.timestamp().column("created_at"),
-  };
-
+  },
+}) {
   static readonly scopes: {
     published: (q: ModelQueryBuilder<typeof Post>) => void;
     createdAfter: (q: ModelQueryBuilder<typeof Post>, date: Date) => void;
@@ -183,12 +183,6 @@ export class Post extends Model {
     published: (q) => q.where("published", "=", true),
     createdAfter: (q, date) => q.where("createdAt", ">=", date),
   };
-
-  declare id: string;
-  declare authorId: number;
-  declare title: string;
-  declare published: boolean;
-  declare createdAt: Date;
 }
 
 // Type-checked scope names and parameter types:

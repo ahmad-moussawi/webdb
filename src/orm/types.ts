@@ -121,12 +121,13 @@ export type ValidatedModelsMap<TModels extends ModelsRegistry> = {
   [K in keyof TModels]: ValidModelConstructor<TModels[K]>;
 };
 
-export type InstanceDataKeys<TInst> = Exclude<
-  {
-    [K in keyof TInst]: TInst[K] extends (...args: any[]) => any ? never : K;
-  }[keyof TInst],
-  keyof ModelLike | 'pivot'
-> &
+export type InstanceDataKeys<TInst> = {
+  [K in Exclude<keyof TInst, keyof ModelLike | 'pivot'>]: TInst[K] extends (
+    ...args: any[]
+  ) => any
+    ? never
+    : K;
+}[Exclude<keyof TInst, keyof ModelLike | 'pivot'>] &
   string;
 
 export type InstanceAttributes<TInst> = {
@@ -144,8 +145,9 @@ export type WritableKeys<T> = {
   >;
 }[keyof T];
 
-export type MutableInstanceDataKeys<TInst> = WritableKeys<TInst> &
-  InstanceDataKeys<TInst>;
+export type MutableInstanceDataKeys<TInst> = WritableKeys<
+  Pick<TInst, InstanceDataKeys<TInst>>
+>;
 
 export type MutableInstanceAttributes<TInst> = {
   [K in MutableInstanceDataKeys<TInst>]: TInst[K];

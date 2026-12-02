@@ -9,6 +9,7 @@ import {
   TimestampColumnBuilder,
   type AnyColumnBuilder,
   type ColumnMap,
+  type InferModelInstanceAttributes,
 } from './columns.js';
 import {
   InvalidModelConfigurationError,
@@ -94,11 +95,69 @@ function toJsonSafeValue(val: unknown): unknown {
 }
 
 /**
+ * Options for defining a typed Model base class with `Model.define(...)` or `defineModel(...)`
+ * so columns are declared once and automatically inferred as instance properties.
+ */
+export interface DefineModelOptions<
+  TTable extends string,
+  TCols extends ColumnMap,
+  TCreatedAt extends keyof TCols & string = never,
+  TUpdatedAt extends keyof TCols & string = never,
+  TSoftDelete extends keyof TCols & string = never,
+> {
+  readonly table: TTable;
+  readonly columns: TCols;
+  readonly indexes?: readonly {
+    readonly columns: readonly (keyof TCols & string)[];
+    readonly unique?: boolean;
+    readonly name?: string;
+  }[];
+  readonly timestamps?: {
+    readonly createdAt?: TCreatedAt;
+    readonly updatedAt?: TUpdatedAt;
+  };
+  readonly softDeletes?: TSoftDelete;
+  readonly relationNames?: readonly string[];
+  readonly hooks?: ModelHooks<Model & InferModelInstanceAttributes<TCols>>;
+}
+
+export type DefinedTimestamps<
+  TCreatedAt extends string,
+  TUpdatedAt extends string,
+> = [TCreatedAt | TUpdatedAt] extends [never]
+  ? undefined
+  : ([TCreatedAt] extends [never]
+      ? Record<never, never>
+      : { readonly createdAt: TCreatedAt }) &
+      ([TUpdatedAt] extends [never]
+        ? Record<never, never>
+        : { readonly updatedAt: TUpdatedAt });
+
+export interface DefinedModelConstructor<
+  TTable extends string,
+  TCols extends ColumnMap,
+  TCreatedAt extends keyof TCols & string = never,
+  TUpdatedAt extends keyof TCols & string = never,
+  TSoftDelete extends keyof TCols & string = never,
+> {
+  new (): Model & InferModelInstanceAttributes<TCols>;
+  readonly table: TTable;
+  readonly columns: TCols;
+  readonly indexes?: readonly ModelIndexDefinition[];
+  readonly timestamps: DefinedTimestamps<TCreatedAt, TUpdatedAt>;
+  readonly softDeletes: [TSoftDelete] extends [never]
+    ? undefined
+    : TSoftDelete;
+  readonly relationNames?: readonly string[];
+  readonly hooks?: ModelHooks<any>;
+}
+
+/**
  * Abstract base class for all WebDB ORM models.
  *
- * Subclasses declare `static readonly table`, `static readonly columns`,
- * explicit typed `declare` properties, and explicit relation methods
- * (`hasOne`, `hasMany`, `belongsTo`, `belongsToMany`).
+ * Subclasses may either extend `Model.define({ table, columns, ... })` for single-source
+ * column inference, or declare `static readonly table`, `static readonly columns`,
+ * and explicit `declare` properties alongside relation methods.
  */
 export abstract class Model implements ModelLike {
   public static readonly table: string;
@@ -108,6 +167,50 @@ export abstract class Model implements ModelLike {
   public static readonly softDeletes?: string;
   public static readonly relationNames?: readonly string[];
   public static readonly hooks?: ModelHooks<any>;
+
+  /**
+   * Defines a typed `Model` base class whose instance properties are inferred
+   * directly from `columns` without needing duplicate `declare` fields.
+   */
+  public static define<
+    TTable extends string,
+    TCols extends ColumnMap,
+    TCreatedAt extends keyof TCols & string = never,
+    TUpdatedAt extends keyof TCols & string = never,
+    TSoftDelete extends keyof TCols & string = never,
+  >(
+    options: DefineModelOptions<
+      TTable,
+      TCols,
+      TCreatedAt,
+      TUpdatedAt,
+      TSoftDelete
+    >,
+  ): DefinedModelConstructor<
+    TTable,
+    TCols,
+    TCreatedAt,
+    TUpdatedAt,
+    TSoftDelete
+  > {
+    class DefinedModel extends Model {
+      public static override readonly table = options.table;
+      public static override readonly columns = options.columns;
+      public static override readonly indexes = options.indexes;
+      public static override readonly timestamps = options.timestamps;
+      public static override readonly softDeletes = options.softDeletes;
+      public static override readonly relationNames = options.relationNames;
+      public static override readonly hooks = options.hooks;
+    }
+    Object.defineProperty(DefinedModel, 'name', { value: options.table });
+    return DefinedModel as unknown as DefinedModelConstructor<
+      TTable,
+      TCols,
+      TCreatedAt,
+      TUpdatedAt,
+      TSoftDelete
+    >;
+  }
 
   /** Narrowed container for eager-loaded relations (`with(...)` / `load(...)`). */
   public get relations(): Record<never, never> {
@@ -715,4 +818,31 @@ export abstract class Model implements ModelLike {
   public toJSON(): Record<string, any> {
     return this.serializeModel(true);
   }
+}
+
+/**
+ * Standalone helper equivalent to `Model.define(options)`.
+ */
+export function defineModel<
+  TTable extends string,
+  TCols extends ColumnMap,
+  TCreatedAt extends keyof TCols & string = never,
+  TUpdatedAt extends keyof TCols & string = never,
+  TSoftDelete extends keyof TCols & string = never,
+>(
+  options: DefineModelOptions<
+    TTable,
+    TCols,
+    TCreatedAt,
+    TUpdatedAt,
+    TSoftDelete
+  >,
+): DefinedModelConstructor<
+  TTable,
+  TCols,
+  TCreatedAt,
+  TUpdatedAt,
+  TSoftDelete
+> {
+  return Model.define(options);
 }

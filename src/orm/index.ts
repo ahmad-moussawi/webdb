@@ -27,6 +27,9 @@ export {
   type InferSerialized,
   type PrimaryKeyKeys,
   type PrimaryKeyValue,
+  type ReadonlyColumnKeys,
+  type MutableColumnKeys,
+  type InferModelInstanceAttributes,
 } from './columns.js';
 
 export type {
@@ -55,7 +58,13 @@ export type {
   PivotToggleResult,
 } from './types.js';
 
-export { Model } from './model.js';
+export {
+  Model,
+  defineModel,
+  type DefineModelOptions,
+  type DefinedTimestamps,
+  type DefinedModelConstructor,
+} from './model.js';
 
 export {
   HasOne,

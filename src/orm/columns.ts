@@ -722,6 +722,21 @@ export type InferAttributes<C extends ColumnMap> = Simplify<{
   [K in keyof C]: C[K]['_value'];
 }>;
 
+export type ReadonlyColumnKeys<C extends ColumnMap> = {
+  [K in keyof C]: C[K]['_meta']['readonly'] extends true ? K : never;
+}[keyof C];
+
+export type MutableColumnKeys<C extends ColumnMap> = Exclude<
+  keyof C,
+  ReadonlyColumnKeys<C>
+>;
+
+export type InferModelInstanceAttributes<C extends ColumnMap> = {
+  [K in MutableColumnKeys<C>]: C[K]['_value'];
+} & {
+  readonly [K in ReadonlyColumnKeys<C>]: C[K]['_value'];
+};
+
 type IsOptionalOnInsert<
   C extends AnyColumnBuilder,
   K extends PropertyKey,
