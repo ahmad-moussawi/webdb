@@ -94,7 +94,7 @@
 .vp-doc a.wd-btn-primary,
 .vp-doc a.wd-btn-primary:hover {
   /* beat the docs theme's link colour so the label stays readable */
-  color: #fff !important;
+  color: var(--webdb-btn-primary-text) !important;
   text-decoration: none;
 }
 .wd-btn-primary {
