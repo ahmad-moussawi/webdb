@@ -38,6 +38,34 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Detect docs-only changes
+        id: changes
+        run: |
+          BEFORE="${{ github.event.before }}"
+          AFTER="${{ github.sha }}"
+          if [ "${{ github.event_name }}" != "push" ] || [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "Running tests (non-push event or unavailable base commit)."
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only "$BEFORE" "$AFTER")
+          run_tests=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              docs/*) ;;
+              *) run_tests=true; break ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "run_tests=$run_tests" >> "$GITHUB_OUTPUT"
+          if [ "$run_tests" = "true" ]; then
+            echo "Non-docs changes detected; unit & E2E tests will run."
+          else
+            echo "Only docs/** changed; skipping unit & E2E tests."
+          fi
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -52,15 +80,18 @@ jobs:
         run: npm ci
 
       - name: Run unit & integration tests
+        if: steps.changes.outputs.run_tests == 'true'
         run: npm test
 
       - name: Prepare Library, Playground & Benchmarks
         run: npm run docs:prepare
 
       - name: Install Playwright Chromium for E2E tests
+        if: steps.changes.outputs.run_tests == 'true'
         run: npx playwright install --with-deps chromium
 
       - name: Run E2E tests
+        if: steps.changes.outputs.run_tests == 'true'
         run: npm run test:e2e
 
       - name: Build VitePress for GitHub Pages (/webdb/)
