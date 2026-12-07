@@ -35,11 +35,17 @@
 // 0x8000: High bit in var-offset table length field indicating an OverflowDescr...
 #define OVERFLOW_LEN_FLAG 32768
 
+// 0x4000: Transient RESULT_BUFFER-only bit in var-offset table length field ind...
+#define ARENA_REF_LEN_FLAG 16384
+
 // 0x01: Record header flag indicating an active (non-deleted) row.
 #define ROW_FLAG_ACTIVE 1
 
 // 0x02: Record header flag indicating at least one column is stored in overflow...
 #define ROW_FLAG_HAS_OVERFLOW 2
+
+// 0x04: Transient RESULT_BUFFER-only record header flag indicating at least one...
+#define ROW_FLAG_HAS_ARENA_REF 4
 
 // SLOTTED_PAGE_HEADER
 #define PAGE_HEADER_OFFSET_TYPE 0

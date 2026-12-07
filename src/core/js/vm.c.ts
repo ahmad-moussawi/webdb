@@ -47,6 +47,8 @@ import {
   VM_CTX_UDF_START_REG,
   VM_CTX_UDF_NUM_ARGS,
   VM_CTX_UDF_DEST_REG,
+  VM_CTX_SCRATCH_ARENA_USED,
+  VM_CTX_UDF_INSTR_PC,
   VM_REG_IS_NULL,
   VM_REG_TYPE,
   VM_REG_I32,
@@ -59,6 +61,7 @@ import {
   VM_CUR_SLOT_IDX,
   VM_CUR_CELL_IDX,
   VM_CUR_ROW_OFFSET,
+  VM_CUR_SCRATCH_MARK,
   VM_CTX_PAGE_TO_SLOT_OFF,
   VM_CTX_PAGE_TO_SLOT_BUCKETS,
   VM_STATUS_HOST_UDF,
@@ -68,12 +71,16 @@ import {
   vm_ensure_resident,
   vm_position_data_cursor,
   vm_resolve_table_off,
-  vm_phys_alloc,
+  vm_scratch_alloc,
+  vm_oom_status,
+  vm_clear_ov_state,
   vm_reg_set_null,
   vm_reg_set_i32,
   vm_reg_set_i64,
   vm_reg_set_f64,
   vm_reg_set_slice,
+  vm_reg_set_overflow,
+  vm_ensure_reg_materialized,
   vm_reg_copy,
   vm_uuid_decode_view,
   vm_ulid_decode_view,
@@ -109,7 +116,6 @@ import {
   vm_agg_step_raw,
   vm_agg_next_raw,
   vm_agg_final_raw,
-  vm_load_overflow_column,
 } from "./vm.helpers.c.ts";
 
 // Re-export helpers, host runner, context functions, and types for public/core consumers
@@ -200,6 +206,8 @@ export function vm_step_raw(
     switch (op) {
       case OpCode.OP_HALT: {
         write_u32(view, ctx_off + VM_CTX_ARENA_OFFSET, 0);
+        write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+        vm_clear_ov_state(view, ctx_off);
         return vm_set_status(view, ctx_off, pc, VmStatus.DONE);
       }
 
@@ -275,6 +283,16 @@ export function vm_step_raw(
           page_id,
         );
         if (page_get_type(view, page_offset) !== PAGE_TYPE_LEAF_DATA) {
+          if (cursor_idx === 0) {
+            write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+            write_u32(view, cur_off + VM_CUR_SCRATCH_MARK, 0);
+          } else {
+            write_u32(
+              view,
+              cur_off + VM_CUR_SCRATCH_MARK,
+              read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+            );
+          }
           pc = jump_target;
           break;
         }
@@ -288,9 +306,29 @@ export function vm_step_raw(
             write_u32(view, cur_off + VM_CUR_PAGE_ID, chain_next);
             pc = instr_pc;
           } else {
+            if (cursor_idx === 0) {
+              write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+              write_u32(view, cur_off + VM_CUR_SCRATCH_MARK, 0);
+            } else {
+              write_u32(
+                view,
+                cur_off + VM_CUR_SCRATCH_MARK,
+                read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+              );
+            }
             pc = jump_target;
           }
         } else {
+          if (cursor_idx === 0) {
+            write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+            write_u32(view, cur_off + VM_CUR_SCRATCH_MARK, 0);
+          } else {
+            write_u32(
+              view,
+              cur_off + VM_CUR_SCRATCH_MARK,
+              read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+            );
+          }
           write_i32(view, cur_off + VM_CUR_CELL_IDX, 0);
           const rel_cell_offset: u16 = page_get_cell_offset(view, page_offset, 0);
           write_u32(
@@ -314,6 +352,11 @@ export function vm_step_raw(
         }
 
         const cur_off: u32 = vm_cursor_off(ctx_off, cursor_idx);
+        write_u32(
+          view,
+          ctx_off + VM_CTX_SCRATCH_ARENA_USED,
+          read_u32(view, cur_off + VM_CUR_SCRATCH_MARK),
+        );
         const page_id: u32 = read_u32(view, cur_off + VM_CUR_PAGE_ID);
         const page_offset: u32 = vm_resolve_page_offset(
           view,
@@ -407,6 +450,16 @@ export function vm_step_raw(
         }
 
         const cur_off: u32 = vm_cursor_off(ctx_off, cursor_idx);
+        if (cursor_idx === 0) {
+          write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+          write_u32(view, cur_off + VM_CUR_SCRATCH_MARK, 0);
+        } else {
+          write_u32(
+            view,
+            cur_off + VM_CUR_SCRATCH_MARK,
+            read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+          );
+        }
         const page_id: u32 = read_u32(view, cur_off + VM_CUR_PAGE_ID);
         const page_offset: u32 = vm_resolve_page_offset(
           view,
@@ -451,6 +504,11 @@ export function vm_step_raw(
         }
 
         const cur_off: u32 = vm_cursor_off(ctx_off, cursor_idx);
+        write_u32(
+          view,
+          ctx_off + VM_CTX_SCRATCH_ARENA_USED,
+          read_u32(view, cur_off + VM_CUR_SCRATCH_MARK),
+        );
         const page_id: u32 = read_u32(view, cur_off + VM_CUR_PAGE_ID);
         const page_offset: u32 = vm_resolve_page_offset(
           view,
@@ -563,9 +621,9 @@ export function vm_step_raw(
               col_idx,
             );
             const out_len: u32 = col_type === DataType.UUID ? 36 : 26;
-            const out_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, out_len);
+            const out_off: u32 = vm_scratch_alloc(view, ctx_off, arena_base, out_len);
             if (out_off === 0) {
-              return vm_set_status(view, ctx_off, pc, VmStatus.ARENA_EXHAUSTED);
+              return vm_oom_status(view, ctx_off, instr_pc);
             }
             if (col_type === DataType.UUID) {
               vm_uuid_decode_view(view, col_offset, out_off);
@@ -608,17 +666,10 @@ export function vm_step_raw(
           }
           const first_pid: u32 = read_u32(view, row_offset + rel_offset);
           const total_len: u32 = read_u32(view, row_offset + rel_offset + 4);
-          const ov_status: i32 = vm_load_overflow_column(
-            view,
-            ctx_off,
-            reg_off,
-            target_type,
-            first_pid,
-            total_len,
-            instr_pc,
-          );
-          if (ov_status !== VmStatus.RUNNING) {
-            return ov_status;
+          if (total_len === 0 || first_pid <= 1) {
+            vm_reg_set_slice(view, reg_off, target_type, 0, 0);
+          } else {
+            vm_reg_set_overflow(view, reg_off, target_type, first_pid, total_len);
           }
           break;
         }
@@ -663,8 +714,28 @@ export function vm_step_raw(
 
         const key_reg_off: u32 = vm_reg_off(ctx_off, reg_key);
         if (read_u8(view, key_reg_off + VM_REG_IS_NULL) !== 0) {
+          const data_cur_off: u32 = vm_cursor_off(ctx_off, data_cursor_idx);
+          if (data_cursor_idx === 0) {
+            write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+            write_u32(view, data_cur_off + VM_CUR_SCRATCH_MARK, 0);
+          } else {
+            write_u32(
+              view,
+              data_cur_off + VM_CUR_SCRATCH_MARK,
+              read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+            );
+          }
           pc = jump_miss;
           break;
+        }
+        const key_mat_status: i32 = vm_ensure_reg_materialized(
+          view,
+          ctx_off,
+          key_reg_off,
+          instr_pc,
+        );
+        if (key_mat_status !== VmStatus.RUNNING) {
+          return key_mat_status;
         }
 
         const idx_cur_off: u32 = vm_cursor_off(ctx_off, index_cursor_idx);
@@ -733,20 +804,44 @@ export function vm_step_raw(
         }
 
         if (found === 0) {
+          const data_cur_off: u32 = vm_cursor_off(ctx_off, data_cursor_idx);
+          if (data_cursor_idx === 0) {
+            write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+            write_u32(view, data_cur_off + VM_CUR_SCRATCH_MARK, 0);
+          } else {
+            write_u32(
+              view,
+              data_cur_off + VM_CUR_SCRATCH_MARK,
+              read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+            );
+          }
           pc = jump_miss;
-        } else if (
-          vm_position_data_cursor(
-            view,
-            ctx_off,
-            has_buffer_pool,
-            page_to_slot_off,
-            page_to_slot_buckets,
-            data_cursor_idx,
-            matched_rowid,
-            instr_pc,
-          ) !== VmStatus.RUNNING
-        ) {
-          return VmStatus.PAGE_FAULT;
+        } else {
+          if (
+            vm_position_data_cursor(
+              view,
+              ctx_off,
+              has_buffer_pool,
+              page_to_slot_off,
+              page_to_slot_buckets,
+              data_cursor_idx,
+              matched_rowid,
+              instr_pc,
+            ) !== VmStatus.RUNNING
+          ) {
+            return VmStatus.PAGE_FAULT;
+          }
+          const data_cur_off: u32 = vm_cursor_off(ctx_off, data_cursor_idx);
+          if (data_cursor_idx === 0) {
+            write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
+            write_u32(view, data_cur_off + VM_CUR_SCRATCH_MARK, 0);
+          } else {
+            write_u32(
+              view,
+              data_cur_off + VM_CUR_SCRATCH_MARK,
+              read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED),
+            );
+          }
         }
         break;
       }
@@ -767,6 +862,13 @@ export function vm_step_raw(
         ) {
           return vm_set_status(view, ctx_off, pc, VmStatus.INVALID_BYTECODE);
         }
+
+        const data_cur_off: u32 = vm_cursor_off(ctx_off, data_cursor_idx);
+        write_u32(
+          view,
+          ctx_off + VM_CTX_SCRATCH_ARENA_USED,
+          read_u32(view, data_cur_off + VM_CUR_SCRATCH_MARK),
+        );
 
         const idx_cur_off: u32 = vm_cursor_off(ctx_off, index_cursor_idx);
         let curr_page_id: u32 = read_u32(view, idx_cur_off + VM_CUR_PAGE_ID);
@@ -884,11 +986,33 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, pc, VmStatus.INVALID_BYTECODE);
         }
 
-        const cmp: i32 = vm_compare_reg_3vl(
-          view,
-          vm_reg_off(ctx_off, reg_a),
-          vm_reg_off(ctx_off, reg_b),
-        );
+        const off_a: u32 = vm_reg_off(ctx_off, reg_a);
+        const off_b: u32 = vm_reg_off(ctx_off, reg_b);
+        if (
+          read_u8(view, off_a + VM_REG_IS_NULL) === 0 &&
+          read_u8(view, off_b + VM_REG_IS_NULL) === 0
+        ) {
+          const mat_a: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            off_a,
+            instr_pc,
+          );
+          if (mat_a !== VmStatus.RUNNING) {
+            return mat_a;
+          }
+          const mat_b: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            off_b,
+            instr_pc,
+          );
+          if (mat_b !== VmStatus.RUNNING) {
+            return mat_b;
+          }
+        }
+
+        const cmp: i32 = vm_compare_reg_3vl(view, off_a, off_b);
         let jump: i32 = 0;
         if (op === OpCode.OP_EQ) {
           if (cmp === 0) jump = 1;
@@ -945,6 +1069,24 @@ export function vm_step_raw(
         ) {
           break;
         }
+        const mat_s: i32 = vm_ensure_reg_materialized(
+          view,
+          ctx_off,
+          s_off,
+          instr_pc,
+        );
+        if (mat_s !== VmStatus.RUNNING) {
+          return mat_s;
+        }
+        const mat_p: i32 = vm_ensure_reg_materialized(
+          view,
+          ctx_off,
+          p_off,
+          instr_pc,
+        );
+        if (mat_p !== VmStatus.RUNNING) {
+          return mat_p;
+        }
         const s_data: u32 = read_u32(view, s_off + VM_REG_DATA_OFF);
         const s_len: u32 = read_u32(view, s_off + VM_REG_DATA_LEN);
         const p_data: u32 = read_u32(view, p_off + VM_REG_DATA_OFF);
@@ -982,10 +1124,20 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, pc, VmStatus.INVALID_BYTECODE);
         }
 
-        if (
-          vm_in_set_contains(view, ctx_off, set_idx, vm_reg_off(ctx_off, reg_val)) !==
-          0
-        ) {
+        const reg_val_off: u32 = vm_reg_off(ctx_off, reg_val);
+        if (read_u8(view, reg_val_off + VM_REG_IS_NULL) === 0) {
+          const mat_in: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            reg_val_off,
+            instr_pc,
+          );
+          if (mat_in !== VmStatus.RUNNING) {
+            return mat_in;
+          }
+        }
+
+        if (vm_in_set_contains(view, ctx_off, set_idx, reg_val_off) !== 0) {
           pc = jump_target;
         }
         break;
@@ -1134,6 +1286,19 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
         }
 
+        for (let a: u32 = 0; a < num_args; a++) {
+          const arg_mat: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            vm_reg_off(ctx_off, start_arg_reg + a),
+            instr_pc,
+          );
+          if (arg_mat !== VmStatus.RUNNING) {
+            return arg_mat;
+          }
+        }
+
+        write_u32(view, ctx_off + VM_CTX_UDF_INSTR_PC, instr_pc);
         write_u32(view, ctx_off + VM_CTX_UDF_ID, udf_id);
         write_u32(view, ctx_off + VM_CTX_UDF_START_REG, start_arg_reg);
         write_u32(view, ctx_off + VM_CTX_UDF_NUM_ARGS, num_args);
@@ -1157,15 +1322,30 @@ export function vm_step_raw(
         }
         const src_off: u32 = vm_reg_off(ctx_off, src_reg);
         const dst_off: u32 = vm_reg_off(ctx_off, dest_reg);
+        if (op !== OpCode.OP_COPY) {
+          const src_mat: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            src_off,
+            instr_pc,
+          );
+          if (src_mat !== VmStatus.RUNNING) {
+            return src_mat;
+          }
+        }
         if (op === OpCode.OP_STR_LOWER || op === OpCode.OP_STR_UPPER) {
-          vm_str_case(
+          const case_status: i32 = vm_str_case(
             view,
             ctx_off,
             arena_base,
             src_off,
             dst_off,
             op === OpCode.OP_STR_UPPER ? 1 : 0,
+            instr_pc,
           );
+          if (case_status !== VmStatus.RUNNING) {
+            return case_status;
+          }
         } else if (op === OpCode.OP_STR_TRIM) {
           vm_str_trim(view, src_off, dst_off);
         } else if (op === OpCode.OP_COPY) {
@@ -1195,10 +1375,26 @@ export function vm_step_raw(
         if (src_reg >= 64 || start_reg >= 64 || len_reg >= 64 || dest_reg >= 64) {
           return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
         }
+        const sub_src_off: u32 = vm_reg_off(ctx_off, src_reg);
+        const sub_start_off: u32 = vm_reg_off(ctx_off, start_reg);
+        if (
+          read_u8(view, sub_src_off + VM_REG_IS_NULL) === 0 &&
+          read_u8(view, sub_start_off + VM_REG_IS_NULL) === 0
+        ) {
+          const sub_mat: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            sub_src_off,
+            instr_pc,
+          );
+          if (sub_mat !== VmStatus.RUNNING) {
+            return sub_mat;
+          }
+        }
         vm_utf8_substr(
           view,
-          vm_reg_off(ctx_off, src_reg),
-          vm_reg_off(ctx_off, start_reg),
+          sub_src_off,
+          sub_start_off,
           vm_reg_off(ctx_off, len_reg),
           vm_reg_off(ctx_off, dest_reg),
         );
@@ -1225,6 +1421,24 @@ export function vm_step_raw(
         ) {
           vm_reg_set_null(view, dest_off);
           break;
+        }
+        const lev_mat1: i32 = vm_ensure_reg_materialized(
+          view,
+          ctx_off,
+          s1_off,
+          instr_pc,
+        );
+        if (lev_mat1 !== VmStatus.RUNNING) {
+          return lev_mat1;
+        }
+        const lev_mat2: i32 = vm_ensure_reg_materialized(
+          view,
+          ctx_off,
+          s2_off,
+          instr_pc,
+        );
+        if (lev_mat2 !== VmStatus.RUNNING) {
+          return lev_mat2;
         }
         const dist: i32 = vm_str_levenshtein_view(
           view,
@@ -1339,6 +1553,18 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
         }
 
+        for (let k: u32 = 0; k < num_keys; k++) {
+          const k_mat: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            vm_reg_off(ctx_off, start_reg + k),
+            instr_pc,
+          );
+          if (k_mat !== VmStatus.RUNNING) {
+            return k_mat;
+          }
+        }
+
         const ins_status: i32 = vm_sorter_insert_raw(
           view,
           ctx_off,
@@ -1389,6 +1615,7 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, pc, VmStatus.INVALID_BYTECODE);
         }
 
+        write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
         write_u32(view, ctx_off + VM_CTX_PC, pc);
         const next_status: i32 = vm_sorter_next_raw(
           view,
@@ -1461,7 +1688,29 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
         }
         if (op === OpCode.OP_STR_CONCAT) {
-          vm_str_concat(view, ctx_off, arena_base, start_reg, num_regs, dest_reg);
+          for (let i: u32 = 0; i < num_regs; i++) {
+            const c_mat: i32 = vm_ensure_reg_materialized(
+              view,
+              ctx_off,
+              vm_reg_off(ctx_off, start_reg + i),
+              instr_pc,
+            );
+            if (c_mat !== VmStatus.RUNNING) {
+              return c_mat;
+            }
+          }
+          const concat_status: i32 = vm_str_concat(
+            view,
+            ctx_off,
+            arena_base,
+            start_reg,
+            num_regs,
+            dest_reg,
+            instr_pc,
+          );
+          if (concat_status !== VmStatus.RUNNING) {
+            return concat_status;
+          }
         } else {
           const dst_off: u32 = vm_reg_off(ctx_off, dest_reg);
           let found: i32 = 0;
@@ -1528,6 +1777,18 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
         }
 
+        for (let k: u32 = 0; k < num_keys; k++) {
+          const ak_mat: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            vm_reg_off(ctx_off, start_key_reg + k),
+            instr_pc,
+          );
+          if (ak_mat !== VmStatus.RUNNING) {
+            return ak_mat;
+          }
+        }
+
         const step_status: i32 = vm_agg_step_raw(
           view,
           ctx_off,
@@ -1563,6 +1824,7 @@ export function vm_step_raw(
           return vm_set_status(view, ctx_off, pc, VmStatus.INVALID_BYTECODE);
         }
 
+        write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, 0);
         write_u32(view, ctx_off + VM_CTX_PC, pc);
         const next_status: i32 = vm_agg_next_raw(
           view,

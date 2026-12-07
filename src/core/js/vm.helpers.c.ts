@@ -6,6 +6,7 @@
 
 import {
   PAGE_SIZE,
+  MAX_ROW_SIZE,
   RESULT_BUFFER_OFFSET,
   RESULT_BUFFER_SIZE,
   TRANSIENT_ARENA_OFFSET,
@@ -13,6 +14,12 @@ import {
   MAX_TOPK_HEAP_LIMIT,
   OVERFLOW_HEADER_SIZE,
   OVERFLOW_PAYLOAD_SIZE,
+  OVERFLOW_DESCRIPTOR_SIZE,
+  OVERFLOW_LEN_FLAG,
+  ARENA_REF_LEN_FLAG,
+  ROW_FLAG_ACTIVE,
+  ROW_FLAG_HAS_OVERFLOW,
+  ROW_FLAG_HAS_ARENA_REF,
   PAGE_TYPE_OVERFLOW,
 } from "../../constants.ts";
 import { VmStatus, DataType } from "../../types/index.ts";
@@ -85,11 +92,14 @@ export const VM_CTX_REGISTERS_OFF = 72;
 export const VM_REG_SIZE = 32;
 export const VM_REG_IS_NULL = 0; // u8:  1 if `ctx.registers[r] === null`, 0 otherwise
 export const VM_REG_TYPE = 1; // u8:  DataType tag (INT32, INT64, FLOAT64, TEXT, BLOB, UUID, ULID)
+export const VM_REG_FLAGS = 2; // u8:  0 = inline/materialized, 1 = VM_REG_FLAG_OVERFLOW
+export const VM_REG_FLAG_NONE = 0;
+export const VM_REG_FLAG_OVERFLOW = 1;
 export const VM_REG_I32 = 4; // i32: 32-bit integer value (`Number(ctx.registers[r]) | 0`)
 export const VM_REG_I64 = 8; // i64: 64-bit BigInt value (`BigInt(ctx.registers[r])`)
 export const VM_REG_F64 = 16; // f64: IEEE-754 float64 value (`Number(ctx.registers[r])`)
-export const VM_REG_DATA_OFF = 24; // u32: Linear memory byte offset for TEXT/BLOB/UUID/ULID slice
-export const VM_REG_DATA_LEN = 28; // u32: Byte length of TEXT/BLOB/UUID/ULID slice
+export const VM_REG_DATA_OFF = 24; // u32: Linear memory byte offset for TEXT/BLOB/UUID/ULID slice (or first_page_id if OVERFLOW)
+export const VM_REG_DATA_LEN = 28; // u32: Byte length of TEXT/BLOB/UUID/ULID slice (or total_len if OVERFLOW)
 
 // 16 Cursors * 24 bytes each (at ctx_off + 2120 .. ctx_off + 2503)
 // Pure JS equivalent: `ctx.cursors[cursor_idx]`
@@ -101,6 +111,7 @@ export const VM_CUR_SLOT_IDX = 8; // i32: JS `cursor.slotIdx` (BufferPool frame 
 export const VM_CUR_CELL_IDX = 12; // i32: JS `cursor.cellIdx` (current row index in page)
 export const VM_CUR_ROW_OFFSET = 16; // u32: JS `cursor.rowOffset` (absolute byte offset of row cell)
 export const VM_CUR_FLAGS = 20; // u32: JS `cursor.flags`
+export const VM_CUR_SCRATCH_MARK = 20; // u32: Per-cursor scratch arena watermark
 
 // 16 Table Descriptors * 260 bytes each (at ctx_off + 2504 .. ctx_off + 6663)
 // Pure JS equivalent: `ctx.tables[cursor_idx].columns` (supports up to MAX_COLUMNS_PER_TABLE = 256)
@@ -157,6 +168,15 @@ export const VM_CTX_SLOTS_BASE_OFF = 7568; // u32: Base byte offset of buffer po
 export const VM_CTX_PAGE_TO_SLOT_OFF = 7572; // u32: Byte offset of PAGE_TO_SLOT hash table
 export const VM_CTX_PAGE_TO_SLOT_BUCKETS = 7576; // u32: Number of buckets in PAGE_TO_SLOT hash table
 export const VM_CTX_ARENA_BASE_OFF = 7580; // u32: Byte offset of transient query arena base
+export const VM_CTX_SCRATCH_ARENA_USED = 7584; // u32: Top-down per-row scratch arena usage
+export const VM_CTX_PHYS_ARENA_CAPACITY = 7588; // u32: Effective arena capacity in bytes
+export const VM_CTX_PHYS_ARENA_FLOOR = 7592; // u32: Post-inSets persistent arena floor
+export const VM_CTX_OV_DEST_OFF = 7596; // u32: Streaming overflow destination offset
+export const VM_CTX_OV_CURR_PID = 7600; // u32: Streaming overflow current page id
+export const VM_CTX_OV_COPIED = 7604; // u32: Streaming overflow copied byte count
+export const VM_CTX_OV_TOTAL_LEN = 7608; // u32: Streaming overflow expected total length
+export const VM_CTX_OV_HOPS = 7612; // u32: Streaming overflow hop counter across faults
+export const VM_CTX_UDF_INSTR_PC = 7616; // u32: Instruction PC saved before OP_CALL_UDF yield
 export const VM_CTX_SCRATCH_OFF = 7680; // Scratch buffer inside `VM_CONTEXT_OFFSET`
 export const VM_STATUS_HOST_UDF = 99; // Yield code asking host wrapper to invoke `ctx.udfs[udf_id]`
 
@@ -334,8 +354,15 @@ export function vm_resolve_table_off(
 
 /**
  * @export_c
- * Bump-pointer allocator in `TRANSIENT_ARENA_OFFSET` (8-byte aligned).
- * Pure JS equivalent: `new Uint8Array(bytes)` / heap object allocation.
+ */
+export function vm_arena_capacity(view: DataView, ctx_off: u32): u32 {
+  const cap: u32 = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_CAPACITY);
+  return cap > 0 ? cap : DEFAULT_MAX_QUERY_MEMORY;
+}
+
+/**
+ * @export_c
+ * Bottom-up persistent bump-pointer allocator in `TRANSIENT_ARENA_OFFSET` (8-byte aligned).
  */
 export function vm_phys_alloc(
   view: DataView,
@@ -343,13 +370,16 @@ export function vm_phys_alloc(
   arena_base: u32,
   bytes: u32,
 ): u32 {
+  const cap: u32 = vm_arena_capacity(view, ctx_off);
   const aligned: u32 = (bytes + 7) & (~7 >>> 0);
   const used: u32 = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED); // JS: ctx.physArenaUsed
+  const scratch: u32 = read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED);
   if (
-    bytes > DEFAULT_MAX_QUERY_MEMORY ||
+    bytes > cap ||
     aligned < bytes ||
-    used > DEFAULT_MAX_QUERY_MEMORY ||
-    aligned > DEFAULT_MAX_QUERY_MEMORY - used
+    used > cap ||
+    scratch > cap - used ||
+    aligned > cap - used - scratch
   ) {
     return 0;
   }
@@ -359,11 +389,67 @@ export function vm_phys_alloc(
 
 /**
  * @export_c
+ * Top-down per-row scratch allocator sharing the transient arena with `vm_phys_alloc`.
+ */
+export function vm_scratch_alloc(
+  view: DataView,
+  ctx_off: u32,
+  arena_base: u32,
+  bytes: u32,
+): u32 {
+  const cap: u32 = vm_arena_capacity(view, ctx_off);
+  const aligned: u32 = (bytes + 7) & (~7 >>> 0);
+  const used: u32 = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED);
+  const scratch: u32 = read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED);
+  if (
+    bytes > cap ||
+    aligned < bytes ||
+    used > cap ||
+    scratch > cap - used ||
+    aligned > cap - used - scratch
+  ) {
+    return 0;
+  }
+  const next_scratch: u32 = scratch + aligned;
+  write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, next_scratch);
+  return arena_base + (cap - next_scratch);
+}
+
+/**
+ * @export_c
+ * Returns `BUFFER_FULL` when rows are waiting in `RESULT_BUFFER` so the host drains
+ * buffered `ARENA_REF` memory before retrying `instr_pc`; otherwise returns `ARENA_EXHAUSTED`.
+ */
+export function vm_oom_status(
+  view: DataView,
+  ctx_off: u32,
+  instr_pc: u32,
+): i32 {
+  if (read_u32(view, ctx_off + VM_CTX_RESULT_COUNT) > 0) {
+    return vm_set_status(view, ctx_off, instr_pc, VmStatus.BUFFER_FULL);
+  }
+  return vm_set_status(view, ctx_off, instr_pc, VmStatus.ARENA_EXHAUSTED);
+}
+
+/**
+ * @export_c
+ */
+export function vm_clear_ov_state(view: DataView, ctx_off: u32): void {
+  write_u32(view, ctx_off + VM_CTX_OV_DEST_OFF, 0);
+  write_u32(view, ctx_off + VM_CTX_OV_CURR_PID, 0);
+  write_u32(view, ctx_off + VM_CTX_OV_COPIED, 0);
+  write_u32(view, ctx_off + VM_CTX_OV_TOTAL_LEN, 0);
+  write_u32(view, ctx_off + VM_CTX_OV_HOPS, 0);
+}
+
+/**
+ * @export_c
  * Pure JS equivalent: `ctx.registers[reg_idx] = null`
  */
 export function vm_reg_set_null(view: DataView, reg_off: u32): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 1); // JS: reg.isNull = true
   write_u8(view, reg_off + VM_REG_TYPE, DataType.NULL); // JS: reg.type = DataType.NULL
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, 0); // JS: reg.i32 = 0
   write_i64(view, reg_off + VM_REG_I64, 0n); // JS: reg.i64 = 0n
   write_f64(view, reg_off + VM_REG_F64, 0.0); // JS: reg.f64 = 0.0
@@ -378,6 +464,7 @@ export function vm_reg_set_null(view: DataView, reg_off: u32): void {
 export function vm_reg_set_i32(view: DataView, reg_off: u32, val: i32): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0); // JS: reg.isNull = false
   write_u8(view, reg_off + VM_REG_TYPE, DataType.INT32); // JS: reg.type = DataType.INT32
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, val); // JS: reg.i32 = val
   write_i64(view, reg_off + VM_REG_I64, f64_to_i64(val)); // JS: reg.i64 = BigInt(val)
   write_f64(view, reg_off + VM_REG_F64, val); // JS: reg.f64 = Number(val)
@@ -393,6 +480,7 @@ export function vm_reg_set_i64(view: DataView, reg_off: u32, val: i64): void {
   const as_f64: f64 = i64_to_f64(val);
   write_u8(view, reg_off + VM_REG_IS_NULL, 0); // JS: reg.isNull = false
   write_u8(view, reg_off + VM_REG_TYPE, DataType.INT64); // JS: reg.type = DataType.INT64
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, i64_to_i32(val)); // JS: reg.i32 = Number(val) | 0
   write_i64(view, reg_off + VM_REG_I64, val); // JS: reg.i64 = val
   write_f64(view, reg_off + VM_REG_F64, as_f64); // JS: reg.f64 = Number(val)
@@ -407,6 +495,7 @@ export function vm_reg_set_i64(view: DataView, reg_off: u32, val: i64): void {
 export function vm_reg_set_f64(view: DataView, reg_off: u32, val: f64): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0); // JS: reg.isNull = false
   write_u8(view, reg_off + VM_REG_TYPE, DataType.FLOAT64); // JS: reg.type = DataType.FLOAT64
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, f64_to_i32(val)); // JS: reg.i32 = Math.trunc(val)
   write_i64(view, reg_off + VM_REG_I64, f64_to_i64(val)); // JS: reg.i64 = BigInt(Math.trunc(val))
   write_f64(view, reg_off + VM_REG_F64, val); // JS: reg.f64 = val
@@ -428,6 +517,7 @@ export function vm_reg_set_slice(
 ): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0); // JS: reg.isNull = false
   write_u8(view, reg_off + VM_REG_TYPE, col_type); // JS: reg.type = col_type (TEXT/BLOB/UUID/ULID)
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, 0);
   write_i64(view, reg_off + VM_REG_I64, 0n);
   write_f64(view, reg_off + VM_REG_F64, 0.0);
@@ -437,10 +527,30 @@ export function vm_reg_set_slice(
 
 /**
  * @export_c
- * Reassembles an out-of-line overflow column chain into the transient query arena
- * and stores the resulting slice in `reg_off`.
- * Returns `VmStatus.RUNNING` on success, `VmStatus.PAGE_FAULT` if an overflow page
- * is not resident in the buffer pool, or `VmStatus.ARENA_EXHAUSTED` on OOM.
+ * Stores a lazy overflow descriptor `(first_page_id, total_len)` in a register.
+ */
+export function vm_reg_set_overflow(
+  view: DataView,
+  reg_off: u32,
+  col_type: u8,
+  first_page_id: u32,
+  total_len: u32,
+): void {
+  write_u8(view, reg_off + VM_REG_IS_NULL, 0);
+  write_u8(view, reg_off + VM_REG_TYPE, col_type);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_OVERFLOW);
+  write_i32(view, reg_off + VM_REG_I32, 0);
+  write_i64(view, reg_off + VM_REG_I64, 0n);
+  write_f64(view, reg_off + VM_REG_F64, 0.0);
+  write_u32(view, reg_off + VM_REG_DATA_OFF, first_page_id);
+  write_u32(view, reg_off + VM_REG_DATA_LEN, total_len);
+}
+
+/**
+ * @export_c
+ * Single-pass streaming overflow loader: allocates `total_len` once in the scratch arena
+ * and copies each resident overflow page immediately so chains longer than the buffer pool
+ * resume from `VM_CTX_OV_CURR_PID` across `PAGE_FAULT` without evicting earlier pages.
  */
 export function vm_load_overflow_column(
   view: DataView,
@@ -452,6 +562,7 @@ export function vm_load_overflow_column(
   instr_pc: u32,
 ): i32 {
   if (total_len === 0 || first_page_id <= 1) {
+    vm_clear_ov_state(view, ctx_off);
     vm_reg_set_slice(view, reg_off, col_type, 0, 0);
     return VmStatus.RUNNING;
   }
@@ -467,15 +578,29 @@ export function vm_load_overflow_column(
   );
   const arena_base: u32 = read_u32(view, ctx_off + VM_CTX_ARENA_BASE_OFF);
 
-  // Pass 1: Verify all overflow pages in the chain are resident and valid before allocating arena memory
-  let curr_pid: u32 = first_page_id;
-  let remaining: u32 = total_len;
-  let hops: u32 = 0;
-  while (curr_pid > 1 && remaining > 0) {
-    hops++;
-    if (hops > 65536) {
-      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
+  let dest_off: u32 = read_u32(view, ctx_off + VM_CTX_OV_DEST_OFF);
+  let curr_pid: u32 = read_u32(view, ctx_off + VM_CTX_OV_CURR_PID);
+  let copied: u32 = read_u32(view, ctx_off + VM_CTX_OV_COPIED);
+  const saved_total: u32 = read_u32(view, ctx_off + VM_CTX_OV_TOTAL_LEN);
+  let hops: u32 = read_u32(view, ctx_off + VM_CTX_OV_HOPS);
+
+  if (dest_off === 0 || saved_total !== total_len) {
+    dest_off = vm_scratch_alloc(view, ctx_off, arena_base, total_len);
+    if (dest_off === 0) {
+      vm_clear_ov_state(view, ctx_off);
+      return vm_oom_status(view, ctx_off, instr_pc);
     }
+    curr_pid = first_page_id;
+    copied = 0;
+    hops = 0;
+    write_u32(view, ctx_off + VM_CTX_OV_DEST_OFF, dest_off);
+    write_u32(view, ctx_off + VM_CTX_OV_TOTAL_LEN, total_len);
+    write_u32(view, ctx_off + VM_CTX_OV_CURR_PID, curr_pid);
+    write_u32(view, ctx_off + VM_CTX_OV_COPIED, 0);
+    write_u32(view, ctx_off + VM_CTX_OV_HOPS, 0);
+  }
+
+  while (curr_pid > 1 && copied < total_len) {
     const slot: i32 = buf_pool_get_resident_slot(
       view,
       page_to_slot_off,
@@ -483,64 +608,29 @@ export function vm_load_overflow_column(
       curr_pid,
     );
     if (slot < 0) {
+      write_u32(view, ctx_off + VM_CTX_OV_CURR_PID, curr_pid);
+      write_u32(view, ctx_off + VM_CTX_OV_COPIED, copied);
+      write_u32(view, ctx_off + VM_CTX_OV_HOPS, hops);
       return vm_page_fault(view, ctx_off, instr_pc, curr_pid);
+    }
+    hops++;
+    if (hops > 65536) {
+      vm_clear_ov_state(view, ctx_off);
+      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
     }
     const page_off: u32 = slots_base + (slot as u32) * PAGE_SIZE;
     if (read_u8(view, page_off) !== PAGE_TYPE_OVERFLOW) {
+      vm_clear_ov_state(view, ctx_off);
       return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
     }
-    const chunk_len: u32 = read_u16(view, page_off + 2);
+    let chunk_len: u32 = read_u16(view, page_off + 2);
     const next_pid: u32 = read_u32(view, page_off + 6);
     if (
       chunk_len === 0 ||
       chunk_len > OVERFLOW_PAYLOAD_SIZE ||
       next_pid === curr_pid
     ) {
-      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
-    }
-    if (chunk_len >= remaining) {
-      remaining = 0;
-    } else {
-      remaining -= chunk_len;
-    }
-    curr_pid = next_pid;
-  }
-
-  if (remaining > 0) {
-    return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
-  }
-
-  const dest_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, total_len);
-  if (dest_off === 0) {
-    write_i32(view, ctx_off + VM_CTX_STATUS, VmStatus.ARENA_EXHAUSTED);
-    return VmStatus.ARENA_EXHAUSTED;
-  }
-
-  // Pass 2: Copy chunks into contiguous arena slice
-  curr_pid = first_page_id;
-  let copied: u32 = 0;
-  let copy_hops: u32 = 0;
-  while (curr_pid > 1 && copied < total_len) {
-    copy_hops++;
-    if (copy_hops > 65536) {
-      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
-    }
-    const slot: i32 = buf_pool_get_resident_slot(
-      view,
-      page_to_slot_off,
-      page_to_slot_buckets,
-      curr_pid,
-    );
-    if (slot < 0) {
-      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
-    }
-    const page_off: u32 = slots_base + (slot as u32) * PAGE_SIZE;
-    if (read_u8(view, page_off) !== PAGE_TYPE_OVERFLOW) {
-      return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
-    }
-    let chunk_len: u32 = read_u16(view, page_off + 2);
-    const next_pid: u32 = read_u32(view, page_off + 6);
-    if (chunk_len === 0 || chunk_len > OVERFLOW_PAYLOAD_SIZE || next_pid === curr_pid) {
+      vm_clear_ov_state(view, ctx_off);
       return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
     }
     if (copied + chunk_len > total_len) {
@@ -557,8 +647,43 @@ export function vm_load_overflow_column(
     curr_pid = next_pid;
   }
 
+  vm_clear_ov_state(view, ctx_off);
+  if (copied < total_len) {
+    return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
+  }
+
   vm_reg_set_slice(view, reg_off, col_type, dest_off, copied);
   return VmStatus.RUNNING;
+}
+
+/**
+ * @export_c
+ * Materializes a lazy overflow register into contiguous scratch memory on demand.
+ */
+export function vm_ensure_reg_materialized(
+  view: DataView,
+  ctx_off: u32,
+  reg_off: u32,
+  instr_pc: u32,
+): i32 {
+  if (read_u8(view, reg_off + VM_REG_IS_NULL) !== 0) {
+    return VmStatus.RUNNING;
+  }
+  if ((read_u8(view, reg_off + VM_REG_FLAGS) & VM_REG_FLAG_OVERFLOW) === 0) {
+    return VmStatus.RUNNING;
+  }
+  const col_type: u8 = read_u8(view, reg_off + VM_REG_TYPE);
+  const first_pid: u32 = read_u32(view, reg_off + VM_REG_DATA_OFF);
+  const total_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
+  return vm_load_overflow_column(
+    view,
+    ctx_off,
+    reg_off,
+    col_type,
+    first_pid,
+    total_len,
+    instr_pc,
+  );
 }
 
 /**
@@ -588,6 +713,10 @@ export function vm_reg_clone_to_arena(
   const is_null: u8 = read_u8(view, src_reg_off + VM_REG_IS_NULL);
   if (is_null !== 0) return 0;
 
+  if ((read_u8(view, src_reg_off + VM_REG_FLAGS) & VM_REG_FLAG_OVERFLOW) !== 0) {
+    return -1;
+  }
+
   const r_type: u8 = read_u8(view, src_reg_off + VM_REG_TYPE);
   if (
     r_type === DataType.TEXT ||
@@ -597,7 +726,10 @@ export function vm_reg_clone_to_arena(
   ) {
     const d_off: u32 = read_u32(view, src_reg_off + VM_REG_DATA_OFF);
     const d_len: u32 = read_u32(view, src_reg_off + VM_REG_DATA_LEN);
-    if (d_len > 0 && d_off < arena_base) {
+    const phys_used: u32 = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED);
+    const is_persistent: i32 =
+      d_off >= arena_base && d_off < arena_base + phys_used ? 1 : 0;
+    if (d_len > 0 && is_persistent === 0) {
       const copy_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, d_len);
       if (copy_off === 0) return -1;
       memcpy(view, copy_off, view, d_off, d_len);
@@ -1393,21 +1525,21 @@ export function vm_str_case(
   src_reg_off: u32,
   dest_reg_off: u32,
   to_upper: i32,
-): void {
+  instr_pc: u32,
+): i32 {
   if (read_u8(view, src_reg_off + VM_REG_IS_NULL) !== 0) {
     vm_reg_set_null(view, dest_reg_off);
-    return;
+    return VmStatus.RUNNING;
   }
   const src_off: u32 = read_u32(view, src_reg_off + VM_REG_DATA_OFF);
   const len: u32 = read_u32(view, src_reg_off + VM_REG_DATA_LEN);
   if (len === 0) {
     vm_reg_set_slice(view, dest_reg_off, DataType.TEXT, 0, 0);
-    return;
+    return VmStatus.RUNNING;
   }
-  const out_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, len);
+  const out_off: u32 = vm_scratch_alloc(view, ctx_off, arena_base, len);
   if (out_off === 0) {
-    write_i32(view, ctx_off + VM_CTX_STATUS, VmStatus.ARENA_EXHAUSTED);
-    return;
+    return vm_oom_status(view, ctx_off, instr_pc);
   }
   for (let i: u32 = 0; i < len; i++) {
     const ch: i32 = read_u8(view, src_off + i);
@@ -1418,6 +1550,7 @@ export function vm_str_case(
     );
   }
   vm_reg_set_slice(view, dest_reg_off, DataType.TEXT, out_off, len);
+  return VmStatus.RUNNING;
 }
 
 /**
@@ -1577,7 +1710,8 @@ export function vm_str_concat(
   start_reg: u32,
   num_regs: u32,
   dest_reg: u32,
-): void {
+  instr_pc: u32,
+): i32 {
   let total_len: u32 = 0;
   let has_val: i32 = 0;
   const scratch: u32 = ctx_off + VM_CTX_SCRATCH_OFF;
@@ -1607,17 +1741,16 @@ export function vm_str_concat(
   const dest_off: u32 = vm_reg_off(ctx_off, dest_reg);
   if (has_val === 0) {
     vm_reg_set_null(view, dest_off);
-    return;
+    return VmStatus.RUNNING;
   }
   if (total_len === 0) {
     vm_reg_set_slice(view, dest_off, DataType.TEXT, 0, 0);
-    return;
+    return VmStatus.RUNNING;
   }
 
-  const out_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, total_len);
+  const out_off: u32 = vm_scratch_alloc(view, ctx_off, arena_base, total_len);
   if (out_off === 0) {
-    write_i32(view, ctx_off + VM_CTX_STATUS, VmStatus.ARENA_EXHAUSTED);
-    return;
+    return vm_oom_status(view, ctx_off, instr_pc);
   }
   let pos: u32 = 0;
   for (let i: u32 = 0; i < num_regs; i++) {
@@ -1649,6 +1782,7 @@ export function vm_str_concat(
   }
 
   vm_reg_set_slice(view, dest_off, DataType.TEXT, out_off, total_len);
+  return VmStatus.RUNNING;
 }
 
 /**
@@ -1735,6 +1869,16 @@ export function vm_emit_raw_row(
   const out_target: u32 = RESULT_BUFFER_OFFSET + result_offset;
   write_u16(view, out_target, row_len as u16);
   memcpy(view, out_target + 2, view, row_src_off, row_len);
+  if (row_len > 0) {
+    const raw_flags: u8 = read_u8(view, out_target + 2);
+    if ((raw_flags & ROW_FLAG_HAS_ARENA_REF) !== 0) {
+      write_u8(
+        view,
+        out_target + 2,
+        (raw_flags - ROW_FLAG_HAS_ARENA_REF) as u8,
+      );
+    }
+  }
 
   write_u32(view, ctx_off + VM_CTX_RESULT_OFFSET, result_offset + needed);
   write_u32(
@@ -1796,10 +1940,27 @@ export function vm_serialize_and_emit_result_row(
   num_cols: u32,
   instr_pc: u32,
 ): i32 {
+  if (num_cols > 64) {
+    return vm_set_status(view, ctx_off, instr_pc, VmStatus.INVALID_BYTECODE);
+  }
+
+  const saved_phys_used: u32 = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED);
+  const has_buffer_pool: u32 = read_u32(view, ctx_off + VM_CTX_HAS_BUFFER_POOL);
+  const arena_base: u32 = read_u32(view, ctx_off + VM_CTX_ARENA_BASE_OFF);
+
+  const col_types = new Uint8Array(64);
+  const col_modes = new Uint8Array(64);
+  const arena_ptrs = new Uint32Array(64);
+  for (let c: u32 = 0; c < num_cols; c++) {
+    col_types[c] = 0;
+    col_modes[c] = 0;
+    arena_ptrs[c] = 0;
+  }
+
   const null_bitmap_bytes: u32 = (num_cols + 7) >> 3;
   let fixed_slice_size: u32 = 0;
   let var_col_count: u32 = 0;
-  let total_var_payload_size: u32 = 0;
+  let reserved_var_payload: u32 = 0;
 
   for (let c: u32 = 0; c < num_cols; c++) {
     const col_type: u8 = vm_infer_result_col_type(
@@ -1809,13 +1970,27 @@ export function vm_serialize_and_emit_result_row(
       num_cols,
       c,
     );
+    col_types[c] = col_type;
     const reg_off: u32 = vm_reg_off(ctx_off, start_reg + c);
     const is_null: u8 = read_u8(view, reg_off + VM_REG_IS_NULL);
 
     if (col_type === DataType.TEXT || col_type === DataType.BLOB) {
       var_col_count++;
       if (is_null === 0) {
-        total_var_payload_size += read_u32(view, reg_off + VM_REG_DATA_LEN);
+        const flags: u8 = read_u8(view, reg_off + VM_REG_FLAGS);
+        if ((flags & VM_REG_FLAG_OVERFLOW) !== 0) {
+          col_modes[c] = 1;
+          reserved_var_payload += OVERFLOW_DESCRIPTOR_SIZE;
+        } else {
+          const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
+          if (d_len <= OVERFLOW_DESCRIPTOR_SIZE) {
+            col_modes[c] = 0;
+            reserved_var_payload += d_len;
+          } else {
+            col_modes[c] = 2;
+            reserved_var_payload += OVERFLOW_DESCRIPTOR_SIZE;
+          }
+        }
       }
     } else if (is_null === 0) {
       if (col_type === DataType.INT32) {
@@ -1823,6 +1998,19 @@ export function vm_serialize_and_emit_result_row(
       } else if (col_type === DataType.INT64 || col_type === DataType.FLOAT64) {
         fixed_slice_size += 8;
       } else if (col_type === DataType.UUID || col_type === DataType.ULID) {
+        if (
+          (read_u8(view, reg_off + VM_REG_FLAGS) & VM_REG_FLAG_OVERFLOW) !== 0
+        ) {
+          const mat_uuid_status: i32 = vm_ensure_reg_materialized(
+            view,
+            ctx_off,
+            reg_off,
+            instr_pc,
+          );
+          if (mat_uuid_status !== VmStatus.RUNNING) {
+            return mat_uuid_status;
+          }
+        }
         fixed_slice_size += 16;
       }
     }
@@ -1831,22 +2019,76 @@ export function vm_serialize_and_emit_result_row(
   const var_offset_table_size: u32 = var_col_count * 4;
   const header_and_tables_size: u32 =
     3 + null_bitmap_bytes + fixed_slice_size + var_offset_table_size;
-  const total_row_size: u32 = header_and_tables_size + total_var_payload_size;
+  let total_row_size: u32 = header_and_tables_size + reserved_var_payload;
+
+  // Greedily inline non-overflow var cols whenever the serialized row fits within MAX_ROW_SIZE
+  for (let c: u32 = 0; c < num_cols; c++) {
+    if (col_modes[c] === 2) {
+      const reg_off: u32 = vm_reg_off(ctx_off, start_reg + c);
+      const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
+      if (d_len <= MAX_ROW_SIZE) {
+        const extra: u32 = d_len - OVERFLOW_DESCRIPTOR_SIZE;
+        if (total_row_size + extra <= MAX_ROW_SIZE) {
+          col_modes[c] = 0;
+          total_row_size += extra;
+        }
+      }
+    }
+  }
 
   const result_offset: u32 = read_u32(view, ctx_off + VM_CTX_RESULT_OFFSET);
   const needed: u32 = 2 + total_row_size;
-  if (needed > RESULT_BUFFER_SIZE) {
+  if (total_row_size > MAX_ROW_SIZE || needed > RESULT_BUFFER_SIZE) {
     return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
   }
   if (result_offset + needed > RESULT_BUFFER_SIZE) {
     return vm_set_status(view, ctx_off, instr_pc, VmStatus.BUFFER_FULL);
   }
 
+  let has_overflow: u8 = 0;
+  let has_arena_ref: u8 = 0;
+
+  for (let c: u32 = 0; c < num_cols; c++) {
+    if (col_modes[c] === 1) {
+      has_overflow = 1;
+    } else if (col_modes[c] === 2) {
+      if (has_buffer_pool === 0) {
+        write_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED, saved_phys_used);
+        return vm_set_status(view, ctx_off, instr_pc, VmStatus.ERROR);
+      }
+      has_arena_ref = 1;
+      const reg_off: u32 = vm_reg_off(ctx_off, start_reg + c);
+      const d_off: u32 = read_u32(view, reg_off + VM_REG_DATA_OFF);
+      const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
+      const is_persistent: i32 =
+        d_off >= arena_base && d_off < arena_base + saved_phys_used ? 1 : 0;
+      if (is_persistent !== 0) {
+        arena_ptrs[c] = d_off;
+      } else {
+        const copy_off: u32 = vm_phys_alloc(view, ctx_off, arena_base, d_len);
+        if (copy_off === 0) {
+          write_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED, saved_phys_used);
+          return vm_oom_status(view, ctx_off, instr_pc);
+        }
+        memcpy(view, copy_off, view, d_off, d_len);
+        arena_ptrs[c] = copy_off;
+      }
+    }
+  }
+
+  let row_flags: u8 = ROW_FLAG_ACTIVE;
+  if (has_overflow !== 0) {
+    row_flags = (row_flags | ROW_FLAG_HAS_OVERFLOW) as u8;
+  }
+  if (has_arena_ref !== 0) {
+    row_flags = (row_flags | ROW_FLAG_HAS_ARENA_REF) as u8;
+  }
+
   const out_target: u32 = RESULT_BUFFER_OFFSET + result_offset;
   write_u16(view, out_target, total_row_size as u16);
 
   const row_start: u32 = out_target + 2;
-  write_u8(view, row_start + 0, 1);
+  write_u8(view, row_start + 0, row_flags);
   write_u16(view, row_start + 1, total_row_size as u16);
   memset(view, row_start + 3, 0, null_bitmap_bytes);
 
@@ -1855,13 +2097,7 @@ export function vm_serialize_and_emit_result_row(
   let current_payload_rel_offset: u32 = header_and_tables_size;
 
   for (let c: u32 = 0; c < num_cols; c++) {
-    const col_type: u8 = vm_infer_result_col_type(
-      view,
-      ctx_off,
-      start_reg,
-      num_cols,
-      c,
-    );
+    const col_type: u8 = col_types[c];
     const reg_off: u32 = vm_reg_off(ctx_off, start_reg + c);
     const is_null: u8 = read_u8(view, reg_off + VM_REG_IS_NULL);
 
@@ -1874,23 +2110,54 @@ export function vm_serialize_and_emit_result_row(
         current_var_table_offset += 4;
       }
     } else if (col_type === DataType.TEXT || col_type === DataType.BLOB) {
+      const mode: u8 = col_modes[c];
       const d_off: u32 = read_u32(view, reg_off + VM_REG_DATA_OFF);
       const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
-      write_u16(
-        view,
-        current_var_table_offset,
-        current_payload_rel_offset as u16,
-      );
-      write_u16(view, current_var_table_offset + 2, d_len as u16);
-      if (d_len > 0) {
-        memcpy(
+      if (mode === 1) {
+        write_u16(
           view,
-          row_start + current_payload_rel_offset,
-          view,
-          d_off,
-          d_len,
+          current_var_table_offset,
+          current_payload_rel_offset as u16,
         );
-        current_payload_rel_offset += d_len;
+        write_u16(
+          view,
+          current_var_table_offset + 2,
+          (OVERFLOW_LEN_FLAG | OVERFLOW_DESCRIPTOR_SIZE) as u16,
+        );
+        write_u32(view, row_start + current_payload_rel_offset, d_off);
+        write_u32(view, row_start + current_payload_rel_offset + 4, d_len);
+        current_payload_rel_offset += OVERFLOW_DESCRIPTOR_SIZE;
+      } else if (mode === 2) {
+        write_u16(
+          view,
+          current_var_table_offset,
+          current_payload_rel_offset as u16,
+        );
+        write_u16(
+          view,
+          current_var_table_offset + 2,
+          (ARENA_REF_LEN_FLAG | OVERFLOW_DESCRIPTOR_SIZE) as u16,
+        );
+        write_u32(view, row_start + current_payload_rel_offset, arena_ptrs[c]);
+        write_u32(view, row_start + current_payload_rel_offset + 4, d_len);
+        current_payload_rel_offset += OVERFLOW_DESCRIPTOR_SIZE;
+      } else {
+        write_u16(
+          view,
+          current_var_table_offset,
+          current_payload_rel_offset as u16,
+        );
+        write_u16(view, current_var_table_offset + 2, d_len as u16);
+        if (d_len > 0) {
+          memcpy(
+            view,
+            row_start + current_payload_rel_offset,
+            view,
+            d_off,
+            d_len,
+          );
+          current_payload_rel_offset += d_len;
+        }
       }
       current_var_table_offset += 4;
     } else if (col_type === DataType.INT32) {
@@ -1918,12 +2185,20 @@ export function vm_serialize_and_emit_result_row(
     } else if (col_type === DataType.UUID) {
       const d_off: u32 = read_u32(view, reg_off + VM_REG_DATA_OFF);
       const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
-      vm_uuid_encode_view(view, d_off, d_len, current_fixed_offset);
+      if (
+        vm_uuid_encode_view(view, d_off, d_len, current_fixed_offset) !== 0
+      ) {
+        memset(view, current_fixed_offset, 0, 16);
+      }
       current_fixed_offset += 16;
     } else if (col_type === DataType.ULID) {
       const d_off: u32 = read_u32(view, reg_off + VM_REG_DATA_OFF);
       const d_len: u32 = read_u32(view, reg_off + VM_REG_DATA_LEN);
-      vm_ulid_encode_view(view, d_off, d_len, current_fixed_offset);
+      if (
+        vm_ulid_encode_view(view, d_off, d_len, current_fixed_offset) !== 0
+      ) {
+        memset(view, current_fixed_offset, 0, 16);
+      }
       current_fixed_offset += 16;
     }
   }
@@ -2167,13 +2442,18 @@ export function vm_sorter_insert_raw(
     write_u32(view, new_entry_off + 12, 0);
 
     for (let k: u32 = 0; k < num_keys; k++) {
-      vm_reg_clone_to_arena(
-        view,
-        ctx_off,
-        arena_base,
-        new_entry_off + 16 + (k << 5),
-        vm_reg_off(ctx_off, start_reg + k),
-      );
+      if (
+        vm_reg_clone_to_arena(
+          view,
+          ctx_off,
+          arena_base,
+          new_entry_off + 16 + (k << 5),
+          vm_reg_off(ctx_off, start_reg + k),
+        ) < 0
+      ) {
+        write_i32(view, ctx_off + VM_CTX_STATUS, VmStatus.ARENA_EXHAUSTED);
+        return VmStatus.ARENA_EXHAUSTED;
+      }
     }
     memcpy(view, row_dst_off, view, row_offset, row_len);
 
@@ -2234,13 +2514,18 @@ export function vm_sorter_insert_raw(
   write_u32(view, entry_off + 12, 0);
 
   for (let k: u32 = 0; k < num_keys; k++) {
-    vm_reg_clone_to_arena(
-      view,
-      ctx_off,
-      arena_base,
-      entry_off + 16 + (k << 5),
-      vm_reg_off(ctx_off, start_reg + k),
-    );
+    if (
+      vm_reg_clone_to_arena(
+        view,
+        ctx_off,
+        arena_base,
+        entry_off + 16 + (k << 5),
+        vm_reg_off(ctx_off, start_reg + k),
+      ) < 0
+    ) {
+      write_i32(view, ctx_off + VM_CTX_STATUS, VmStatus.ARENA_EXHAUSTED);
+      return VmStatus.ARENA_EXHAUSTED;
+    }
   }
   memcpy(view, row_dst_off, view, row_offset, row_len);
 

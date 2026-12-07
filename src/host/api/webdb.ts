@@ -21,8 +21,10 @@ import {
   OVERFLOW_HEADER_SIZE,
   OVERFLOW_PAYLOAD_SIZE,
   OVERFLOW_LEN_FLAG,
+  ARENA_REF_LEN_FLAG,
   OVERFLOW_DESCRIPTOR_SIZE,
   ROW_FLAG_HAS_OVERFLOW,
+  ROW_FLAG_HAS_ARENA_REF,
   HEADER_OFFSET_NEXT_CATALOG_PAGE_ID,
   HEADER_OFFSET_NEXT_INDEX_CATALOG_PAGE_ID,
   HEADER_OFFSET_SCHEMA_VERSION,
@@ -150,6 +152,14 @@ import {
 } from "../../shared/index.ts";
 import {
   VM_CTX_PHYS_ARENA_USED,
+  VM_CTX_PHYS_ARENA_FLOOR,
+  VM_CTX_SCRATCH_ARENA_USED,
+  VM_CTX_SORTERS_OFF,
+  VM_SORTER_SIZE,
+  VM_SRT_IS_OPEN,
+  VM_CTX_AGGS_OFF,
+  VM_AGG_SIZE,
+  VM_AGG_IS_OPEN,
   type VmStepFn,
   type WebDbCoreEngine,
 } from "../../core/js/vm_host.ts";
@@ -1045,13 +1055,23 @@ export class WebDB implements IDatabaseQueryExecutor {
     recordOffset: number,
     selectedCols?: Set<string>,
     strict: boolean = false,
+    allowArenaRef: boolean = false,
+    arenaBaseOffset: number = 0,
   ): Promise<DbRow> {
     if (
       recordOffset < 0 ||
       recordOffset >= view.byteLength ||
       (view.getUint8(recordOffset) & ROW_FLAG_HAS_OVERFLOW) === 0
     ) {
-      return page_deserialize_row(columns, view, recordOffset, selectedCols);
+      return page_deserialize_row(
+        columns,
+        view,
+        recordOffset,
+        selectedCols,
+        undefined,
+        allowArenaRef,
+        arenaBaseOffset,
+      );
     }
     const descriptors: OverflowDescriptorInfo[] = [];
     const row = page_deserialize_row(
@@ -1060,6 +1080,8 @@ export class WebDB implements IDatabaseQueryExecutor {
       recordOffset,
       selectedCols,
       descriptors,
+      allowArenaRef,
+      arenaBaseOffset,
     );
     if (!row || descriptors.length === 0) {
       return row;
@@ -4828,7 +4850,46 @@ export class WebDB implements IDatabaseQueryExecutor {
                 var_offset_table_start + (var_col_idx << 2);
               const rel_offset = view.getUint16(table_entry_offset, true);
               const len = view.getUint16(table_entry_offset + 2, true);
-              if ((len & OVERFLOW_LEN_FLAG) !== 0) {
+              const hasArenaRefFlag =
+                (record_flags & ROW_FLAG_HAS_ARENA_REF) !== 0;
+              const hasOverflowFlag =
+                (record_flags & ROW_FLAG_HAS_OVERFLOW) !== 0;
+              if (hasArenaRefFlag && (len & ARENA_REF_LEN_FLAG) !== 0) {
+                if (
+                  rel_offset >= min_payload_rel_offset &&
+                  rel_offset + OVERFLOW_DESCRIPTOR_SIZE <= record_length &&
+                  record_offset + rel_offset + OVERFLOW_DESCRIPTOR_SIZE <=
+                    view.byteLength
+                ) {
+                  const dataOff = view.getUint32(
+                    record_offset + rel_offset,
+                    true,
+                  );
+                  const dataLen = view.getUint32(
+                    record_offset + rel_offset + 4,
+                    true,
+                  );
+                  if (
+                    dataOff >= this.pool.transientArenaOffset &&
+                    dataOff + dataLen <= view.byteLength
+                  ) {
+                    colArr[rowIdx] =
+                      dataLen === 0
+                        ? ""
+                        : textDecoder.decode(
+                            new Uint8Array(
+                              view.buffer,
+                              view.byteOffset + dataOff,
+                              dataLen,
+                            ),
+                          );
+                  } else {
+                    colArr[rowIdx] = null;
+                  }
+                } else {
+                  colArr[rowIdx] = null;
+                }
+              } else if (hasOverflowFlag && (len & OVERFLOW_LEN_FLAG) !== 0) {
                 if (
                   rel_offset >= min_payload_rel_offset &&
                   rel_offset + OVERFLOW_DESCRIPTOR_SIZE <= record_length &&
@@ -4879,7 +4940,42 @@ export class WebDB implements IDatabaseQueryExecutor {
                 var_offset_table_start + (var_col_idx << 2);
               const rel_offset = view.getUint16(table_entry_offset, true);
               const len = view.getUint16(table_entry_offset + 2, true);
-              if ((len & OVERFLOW_LEN_FLAG) !== 0) {
+              const hasArenaRefFlag =
+                (record_flags & ROW_FLAG_HAS_ARENA_REF) !== 0;
+              const hasOverflowFlag =
+                (record_flags & ROW_FLAG_HAS_OVERFLOW) !== 0;
+              if (hasArenaRefFlag && (len & ARENA_REF_LEN_FLAG) !== 0) {
+                if (
+                  rel_offset >= min_payload_rel_offset &&
+                  rel_offset + OVERFLOW_DESCRIPTOR_SIZE <= record_length &&
+                  record_offset + rel_offset + OVERFLOW_DESCRIPTOR_SIZE <=
+                    view.byteLength
+                ) {
+                  const dataOff = view.getUint32(
+                    record_offset + rel_offset,
+                    true,
+                  );
+                  const dataLen = view.getUint32(
+                    record_offset + rel_offset + 4,
+                    true,
+                  );
+                  if (
+                    dataOff >= this.pool.transientArenaOffset &&
+                    dataOff + dataLen <= view.byteLength
+                  ) {
+                    colArr[rowIdx] = new Uint8Array(
+                      view.buffer.slice(
+                        view.byteOffset + dataOff,
+                        view.byteOffset + dataOff + dataLen,
+                      ),
+                    );
+                  } else {
+                    colArr[rowIdx] = null;
+                  }
+                } else {
+                  colArr[rowIdx] = null;
+                }
+              } else if (hasOverflowFlag && (len & OVERFLOW_LEN_FLAG) !== 0) {
                 if (
                   rel_offset >= min_payload_rel_offset &&
                   rel_offset + OVERFLOW_DESCRIPTOR_SIZE <= record_length &&
@@ -5008,11 +5104,11 @@ export class WebDB implements IDatabaseQueryExecutor {
     ];
 
     resetVmContext(this.vmCtx, executionTables[0], executionTables);
-    this.pool.view.setUint32(
-      this.pool.offsets.vmContextOffset + VM_CTX_PHYS_ARENA_USED,
-      0,
-      true,
-    );
+    this.vmCtx.maxQueryMemory = this.pool.maxQueryMemory;
+    const initCtxOff = this.pool.offsets.vmContextOffset;
+    this.pool.view.setUint32(initCtxOff + VM_CTX_PHYS_ARENA_USED, 0, true);
+    this.pool.view.setUint32(initCtxOff + VM_CTX_SCRATCH_ARENA_USED, 0, true);
+    this.pool.view.setUint32(initCtxOff + VM_CTX_PHYS_ARENA_FLOOR, 0, true);
     if ((bytecode as any).inSets) {
       this.vmCtx.inSets = (bytecode as any).inSets;
     }
@@ -5242,8 +5338,20 @@ export class WebDB implements IDatabaseQueryExecutor {
                       outputColumns,
                       this.pool.view,
                       rowOff,
+                      undefined,
+                      false,
+                      true,
+                      this.pool.transientArenaOffset,
                     )
-                  : page_deserialize_row(outputColumns, this.pool.view, rowOff);
+                  : page_deserialize_row(
+                      outputColumns,
+                      this.pool.view,
+                      rowOff,
+                      undefined,
+                      undefined,
+                      true,
+                      this.pool.transientArenaOffset,
+                    );
               if (record) {
                 if (options.exprCache && rowCache && rowCache[idx]) {
                   options.exprCache.set(record, rowCache[idx]);
@@ -5269,11 +5377,19 @@ export class WebDB implements IDatabaseQueryExecutor {
                     outputColumns,
                     this.pool.view,
                     rowRecordOffset,
+                    undefined,
+                    false,
+                    true,
+                    this.pool.transientArenaOffset,
                   )
                 : page_deserialize_row(
                     outputColumns,
                     this.pool.view,
                     rowRecordOffset,
+                    undefined,
+                    undefined,
+                    true,
+                    this.pool.transientArenaOffset,
                   );
             if (record) {
               rows.push(record);
@@ -5312,6 +5428,47 @@ export class WebDB implements IDatabaseQueryExecutor {
         this.vmCtx.resultOffset = 0;
         this.vmCtx.resultCount = 0;
         this.vmCtx.status = VmStatus.RUNNING;
+        const drainCtxOff = this.pool.offsets.vmContextOffset;
+        let hasOpenState = false;
+        for (let s = 0; s < 4; s++) {
+          if (
+            this.pool.view.getUint8(
+              drainCtxOff +
+                VM_CTX_SORTERS_OFF +
+                s * VM_SORTER_SIZE +
+                VM_SRT_IS_OPEN,
+            ) !== 0
+          ) {
+            hasOpenState = true;
+            break;
+          }
+        }
+        if (!hasOpenState) {
+          for (let a = 0; a < 4; a++) {
+            if (
+              this.pool.view.getUint8(
+                drainCtxOff +
+                  VM_CTX_AGGS_OFF +
+                  a * VM_AGG_SIZE +
+                  VM_AGG_IS_OPEN,
+              ) !== 0
+            ) {
+              hasOpenState = true;
+              break;
+            }
+          }
+        }
+        if (!hasOpenState) {
+          const floor = this.pool.view.getUint32(
+            drainCtxOff + VM_CTX_PHYS_ARENA_FLOOR,
+            true,
+          );
+          this.pool.view.setUint32(
+            drainCtxOff + VM_CTX_PHYS_ARENA_USED,
+            floor,
+            true,
+          );
+        }
       } else if (status === VmStatus.ARENA_EXHAUSTED) {
         this.vmCtx.arenaOffset = 0;
         throw new QueryArenaExhaustedError();

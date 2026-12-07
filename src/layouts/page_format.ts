@@ -66,6 +66,11 @@ export const OVERFLOW_DESCRIPTOR_SIZE = 8;
 export const OVERFLOW_LEN_FLAG = 32768;
 
 /**
+ * 0x4000: Transient RESULT_BUFFER-only bit in var-offset table length field indicating an ArenaRefDescriptor.
+ */
+export const ARENA_REF_LEN_FLAG = 16384;
+
+/**
  * 0x01: Record header flag indicating an active (non-deleted) row.
  */
 export const ROW_FLAG_ACTIVE = 1;
@@ -74,6 +79,11 @@ export const ROW_FLAG_ACTIVE = 1;
  * 0x02: Record header flag indicating at least one column is stored in overflow pages.
  */
 export const ROW_FLAG_HAS_OVERFLOW = 2;
+
+/**
+ * 0x04: Transient RESULT_BUFFER-only record header flag indicating at least one column is stored as an ArenaRefDescriptor.
+ */
+export const ROW_FLAG_HAS_ARENA_REF = 4;
 
 // ============================================================================
 // 1. SLOTTED PAGE HEADER Layout

@@ -65,6 +65,9 @@ export const VM_CTX_PHYS_ARENA_USED = 64;
 export const VM_CTX_REGISTERS_OFF = 72;
 export const VM_REG_IS_NULL = 0;
 export const VM_REG_TYPE = 1;
+export const VM_REG_FLAGS = 2;
+export const VM_REG_FLAG_NONE = 0;
+export const VM_REG_FLAG_OVERFLOW = 1;
 export const VM_REG_I32 = 4;
 export const VM_REG_I64 = 8;
 export const VM_REG_F64 = 16;
@@ -78,6 +81,7 @@ export const VM_CUR_ROOT_PAGE_ID = 4;
 export const VM_CUR_SLOT_IDX = 8;
 export const VM_CUR_CELL_IDX = 12;
 export const VM_CUR_ROW_OFFSET = 16;
+export const VM_CUR_SCRATCH_MARK = 20;
 
 export const VM_CTX_TABLES_OFF = 2504;
 export const VM_TABLE_DESC_SIZE = 260;
@@ -92,6 +96,8 @@ export const VM_KI_DIRECTIONS = 12;
 export const VM_KI_NULL_ORDERS = 20;
 
 export const VM_CTX_SORTERS_OFF = 7184;
+export const VM_SORTER_SIZE = 32;
+export const VM_SRT_IS_OPEN = 0;
 export const VM_CTX_AGGS_OFF = 7312;
 export const VM_AGG_SIZE = 32;
 export const VM_AGG_IS_OPEN = 0;
@@ -107,6 +113,17 @@ export const VM_CTX_SLOTS_BASE_OFF = 7568;
 export const VM_CTX_PAGE_TO_SLOT_OFF = 7572;
 export const VM_CTX_PAGE_TO_SLOT_BUCKETS = 7576;
 export const VM_CTX_ARENA_BASE_OFF = 7580;
+export const VM_CTX_SCRATCH_ARENA_USED = 7584;
+export const VM_CTX_PHYS_ARENA_CAPACITY = 7588;
+export const VM_CTX_PHYS_ARENA_FLOOR = 7592;
+export const VM_CTX_OV_DEST_OFF = 7596;
+export const VM_CTX_OV_CURR_PID = 7600;
+export const VM_CTX_OV_COPIED = 7604;
+export const VM_CTX_OV_TOTAL_LEN = 7608;
+export const VM_CTX_OV_HOPS = 7612;
+export const VM_CTX_UDF_INSTR_PC = 7616;
+const VM_CTX_TAIL_RESERVED_OFF = 7584;
+const VM_CTX_TAIL_RESERVED_SIZE = 96;
 export const VM_STATUS_HOST_UDF = 99;
 
 // ============================================================================
@@ -141,19 +158,33 @@ function hostCursorOff(ctx_off: number, cursor_idx: number): number {
   return ctx_off + VM_CTX_CURSORS_OFF + cursor_idx * VM_CURSOR_SIZE;
 }
 
+class HostArenaExhaustedError extends Error {
+  constructor() {
+    super("Arena memory exhausted for host value");
+  }
+}
+
+function hostArenaCapacity(view: DataView, ctx_off: number): number {
+  const cap = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_CAPACITY);
+  return cap > 0 ? cap : DEFAULT_MAX_QUERY_MEMORY;
+}
+
 function hostPhysAlloc(
   view: DataView,
   ctx_off: number,
   arena_base: number,
   bytes: number,
 ): number {
+  const cap = hostArenaCapacity(view, ctx_off);
   const aligned = (bytes + 7) & (~7 >>> 0);
   const used = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED);
+  const scratch = read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED);
   if (
-    bytes > DEFAULT_MAX_QUERY_MEMORY ||
+    bytes > cap ||
     aligned < bytes ||
-    used > DEFAULT_MAX_QUERY_MEMORY ||
-    aligned > DEFAULT_MAX_QUERY_MEMORY - used
+    used > cap ||
+    scratch > cap - used ||
+    aligned > cap - used - scratch
   ) {
     return 0;
   }
@@ -161,9 +192,34 @@ function hostPhysAlloc(
   return arena_base + used;
 }
 
+function hostScratchAlloc(
+  view: DataView,
+  ctx_off: number,
+  arena_base: number,
+  bytes: number,
+): number {
+  const cap = hostArenaCapacity(view, ctx_off);
+  const aligned = (bytes + 7) & (~7 >>> 0);
+  const used = read_u32(view, ctx_off + VM_CTX_PHYS_ARENA_USED);
+  const scratch = read_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED);
+  if (
+    bytes > cap ||
+    aligned < bytes ||
+    used > cap ||
+    scratch > cap - used ||
+    aligned > cap - used - scratch
+  ) {
+    return 0;
+  }
+  const nextScratch = scratch + aligned;
+  write_u32(view, ctx_off + VM_CTX_SCRATCH_ARENA_USED, nextScratch);
+  return arena_base + (cap - nextScratch);
+}
+
 function hostRegSetNull(view: DataView, reg_off: number): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 1);
   write_u8(view, reg_off + VM_REG_TYPE, DataType.NULL);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, 0);
   write_i64(view, reg_off + VM_REG_I64, 0n);
   write_f64(view, reg_off + VM_REG_F64, 0.0);
@@ -174,6 +230,7 @@ function hostRegSetNull(view: DataView, reg_off: number): void {
 function hostRegSetI32(view: DataView, reg_off: number, val: number): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0);
   write_u8(view, reg_off + VM_REG_TYPE, DataType.INT32);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, val);
   write_i64(view, reg_off + VM_REG_I64, f64_to_i64(val));
   write_f64(view, reg_off + VM_REG_F64, val);
@@ -185,6 +242,7 @@ function hostRegSetI64(view: DataView, reg_off: number, val: bigint): void {
   const as_f64 = i64_to_f64(val);
   write_u8(view, reg_off + VM_REG_IS_NULL, 0);
   write_u8(view, reg_off + VM_REG_TYPE, DataType.INT64);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, i64_to_i32(val));
   write_i64(view, reg_off + VM_REG_I64, val);
   write_f64(view, reg_off + VM_REG_F64, as_f64);
@@ -195,6 +253,7 @@ function hostRegSetI64(view: DataView, reg_off: number, val: bigint): void {
 function hostRegSetF64(view: DataView, reg_off: number, val: number): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0);
   write_u8(view, reg_off + VM_REG_TYPE, DataType.FLOAT64);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, f64_to_i32(val));
   write_i64(view, reg_off + VM_REG_I64, f64_to_i64(val));
   write_f64(view, reg_off + VM_REG_F64, val);
@@ -211,6 +270,7 @@ function hostRegSetSlice(
 ): void {
   write_u8(view, reg_off + VM_REG_IS_NULL, 0);
   write_u8(view, reg_off + VM_REG_TYPE, col_type);
+  write_u8(view, reg_off + VM_REG_FLAGS, VM_REG_FLAG_NONE);
   write_i32(view, reg_off + VM_REG_I32, 0);
   write_i64(view, reg_off + VM_REG_I64, 0n);
   write_f64(view, reg_off + VM_REG_F64, 0.0);
@@ -224,6 +284,7 @@ function writeValueToSlot(
   arena_base: number,
   slot_off: number,
   val: any,
+  useScratch: boolean = false,
 ): void {
   if (val === null || val === undefined) {
     hostRegSetNull(view, slot_off);
@@ -242,9 +303,11 @@ function writeValueToSlot(
     if (bytes.byteLength === 0) {
       hostRegSetSlice(view, slot_off, DataType.TEXT, 0, 0);
     } else {
-      const dst = hostPhysAlloc(view, ctx_off, arena_base, bytes.byteLength);
+      const dst = useScratch
+        ? hostScratchAlloc(view, ctx_off, arena_base, bytes.byteLength)
+        : hostPhysAlloc(view, ctx_off, arena_base, bytes.byteLength);
       if (dst === 0) {
-        throw new Error("Arena memory exhausted for UDF return value");
+        throw new HostArenaExhaustedError();
       }
       new Uint8Array(view.buffer, view.byteOffset + dst, bytes.byteLength).set(
         bytes,
@@ -255,9 +318,11 @@ function writeValueToSlot(
     if (val.byteLength === 0) {
       hostRegSetSlice(view, slot_off, DataType.BLOB, 0, 0);
     } else {
-      const dst = hostPhysAlloc(view, ctx_off, arena_base, val.byteLength);
+      const dst = useScratch
+        ? hostScratchAlloc(view, ctx_off, arena_base, val.byteLength)
+        : hostPhysAlloc(view, ctx_off, arena_base, val.byteLength);
       if (dst === 0) {
-        throw new Error("Arena memory exhausted for UDF return value");
+        throw new HostArenaExhaustedError();
       }
       new Uint8Array(view.buffer, view.byteOffset + dst, val.byteLength).set(
         val,
@@ -378,6 +443,12 @@ export function executeVmStepWithRunner(
   ) {
     memset(activeView, ctx_off, 0, VM_CTX_CURSORS_OFF + 384);
     memset(activeView, ctx_off + VM_CTX_SORTERS_OFF, 0, 256);
+    memset(
+      activeView,
+      ctx_off + VM_CTX_TAIL_RESERVED_OFF,
+      0,
+      VM_CTX_TAIL_RESERVED_SIZE,
+    );
     for (let r = 0; r < 64; r++) {
       write_u8(
         activeView,
@@ -396,6 +467,14 @@ export function executeVmStepWithRunner(
     meta._syncedResetId = ctx._resetId;
     meta._syncedBuffer = activeView.buffer;
   }
+
+  const availArena = Math.max(0, activeView.byteLength - arena_base);
+  const cappedArena =
+    fastHost && ctx.maxQueryMemory > 0
+      ? Math.min(availArena, ctx.maxQueryMemory)
+      : availArena;
+  const physCap = cappedArena & (~7 >>> 0);
+  write_u32(activeView, ctx_off + VM_CTX_PHYS_ARENA_CAPACITY, physCap);
 
   if (needsCopyBack && ctx.resultOffset > 0) {
     const resEnd = RESULT_BUFFER_OFFSET + ctx.resultOffset;
@@ -501,6 +580,11 @@ export function executeVmStepWithRunner(
       }
     }
     meta._syncedInSetsRef = ctx.inSets;
+    write_u32(
+      activeView,
+      ctx_off + VM_CTX_PHYS_ARENA_FLOOR,
+      read_u32(activeView, ctx_off + VM_CTX_PHYS_ARENA_USED),
+    );
   }
 
   if (!fastHost) {
@@ -519,13 +603,18 @@ export function executeVmStepWithRunner(
     const lastRegs: any[] = meta._lastSyncedRegs;
     for (let r = 0; r < 64; r++) {
       if (ctx.registers[r] !== lastRegs[r]) {
-        writeValueToSlot(
-          activeView,
-          ctx_off,
-          arena_base,
-          hostRegOff(ctx_off, r),
-          ctx.registers[r],
-        );
+        try {
+          writeValueToSlot(
+            activeView,
+            ctx_off,
+            arena_base,
+            hostRegOff(ctx_off, r),
+            ctx.registers[r],
+          );
+        } catch {
+          ctx.status = VmStatus.ARENA_EXHAUSTED;
+          return VmStatus.ARENA_EXHAUSTED;
+        }
         lastRegs[r] = ctx.registers[r];
       }
     }
@@ -610,6 +699,7 @@ export function executeVmStepWithRunner(
         arena_base,
         hostRegOff(ctx_off, dest_reg),
         res,
+        true,
       );
       write_i32(activeView, ctx_off + VM_CTX_STATUS, VmStatus.RUNNING);
       status = runRaw(
@@ -619,7 +709,19 @@ export function executeVmStepWithRunner(
         bytecode.byteLength,
         arena_base,
       );
-    } catch {
+    } catch (err) {
+      if (err instanceof HostArenaExhaustedError) {
+        const resCount = read_u32(activeView, ctx_off + VM_CTX_RESULT_COUNT);
+        if (resCount > 0) {
+          const instrPc = read_u32(activeView, ctx_off + VM_CTX_UDF_INSTR_PC);
+          write_u32(activeView, ctx_off + VM_CTX_PC, instrPc);
+          status = VmStatus.BUFFER_FULL;
+        } else {
+          status = VmStatus.ARENA_EXHAUSTED;
+        }
+        write_i32(activeView, ctx_off + VM_CTX_STATUS, status);
+        break;
+      }
       status = VmStatus.ERROR;
       write_i32(activeView, ctx_off + VM_CTX_STATUS, status);
       break;
@@ -633,8 +735,13 @@ export function executeVmStepWithRunner(
   ctx.arenaOffset = read_u32(activeView, ctx_off + VM_CTX_ARENA_OFFSET);
 
   if (fastHost) {
-    if (status === VmStatus.PAGE_FAULT) {
-      ctx.fault_page_id = read_u32(activeView, ctx_off + VM_CTX_FAULT_PAGE_ID);
+    if (status === VmStatus.PAGE_FAULT || status === VmStatus.BUFFER_FULL) {
+      if (status === VmStatus.PAGE_FAULT) {
+        ctx.fault_page_id = read_u32(
+          activeView,
+          ctx_off + VM_CTX_FAULT_PAGE_ID,
+        );
+      }
       for (let c = 0; c < 16; c++) {
         const cur = ctx.cursors[c];
         if (cur) {
@@ -665,7 +772,14 @@ export function executeVmStepWithRunner(
 
     const lastRegs: any[] = meta._lastSyncedRegs;
     for (let r = 0; r < 64; r++) {
-      const val = readValueFromSlot(activeView, hostRegOff(ctx_off, r));
+      const regOff = hostRegOff(ctx_off, r);
+      if (
+        (read_u8(activeView, regOff + VM_REG_FLAGS) & VM_REG_FLAG_OVERFLOW) !==
+        0
+      ) {
+        continue;
+      }
+      const val = readValueFromSlot(activeView, regOff);
       ctx.registers[r] = val;
       lastRegs[r] = val;
     }

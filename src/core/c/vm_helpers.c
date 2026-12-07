@@ -96,6 +96,18 @@
 #define VM_REG_TYPE 1
 #endif
 
+#ifndef VM_REG_FLAGS
+#define VM_REG_FLAGS 2
+#endif
+
+#ifndef VM_REG_FLAG_NONE
+#define VM_REG_FLAG_NONE 0
+#endif
+
+#ifndef VM_REG_FLAG_OVERFLOW
+#define VM_REG_FLAG_OVERFLOW 1
+#endif
+
 #ifndef VM_REG_I32
 #define VM_REG_I32 4
 #endif
@@ -146,6 +158,10 @@
 
 #ifndef VM_CUR_FLAGS
 #define VM_CUR_FLAGS 20
+#endif
+
+#ifndef VM_CUR_SCRATCH_MARK
+#define VM_CUR_SCRATCH_MARK 20
 #endif
 
 #ifndef VM_CTX_TABLES_OFF
@@ -300,6 +316,42 @@
 #define VM_CTX_ARENA_BASE_OFF 7580
 #endif
 
+#ifndef VM_CTX_SCRATCH_ARENA_USED
+#define VM_CTX_SCRATCH_ARENA_USED 7584
+#endif
+
+#ifndef VM_CTX_PHYS_ARENA_CAPACITY
+#define VM_CTX_PHYS_ARENA_CAPACITY 7588
+#endif
+
+#ifndef VM_CTX_PHYS_ARENA_FLOOR
+#define VM_CTX_PHYS_ARENA_FLOOR 7592
+#endif
+
+#ifndef VM_CTX_OV_DEST_OFF
+#define VM_CTX_OV_DEST_OFF 7596
+#endif
+
+#ifndef VM_CTX_OV_CURR_PID
+#define VM_CTX_OV_CURR_PID 7600
+#endif
+
+#ifndef VM_CTX_OV_COPIED
+#define VM_CTX_OV_COPIED 7604
+#endif
+
+#ifndef VM_CTX_OV_TOTAL_LEN
+#define VM_CTX_OV_TOTAL_LEN 7608
+#endif
+
+#ifndef VM_CTX_OV_HOPS
+#define VM_CTX_OV_HOPS 7612
+#endif
+
+#ifndef VM_CTX_UDF_INSTR_PC
+#define VM_CTX_UDF_INSTR_PC 7616
+#endif
+
 #ifndef VM_CTX_SCRATCH_OFF
 #define VM_CTX_SCRATCH_OFF 7680
 #endif
@@ -377,19 +429,55 @@ uint32_t vm_resolve_table_off(uint32_t ctx_off, uint32_t cursor_idx) {
   return ctx_off + VM_CTX_TABLES_OFF;
 }
 
+uint32_t vm_arena_capacity(uint32_t ctx_off) {
+  uint32_t cap = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_CAPACITY));
+  return cap > 0 ? cap : DEFAULT_MAX_QUERY_MEMORY;
+}
+
 uint32_t vm_phys_alloc(uint32_t ctx_off, uint32_t arena_base, uint32_t bytes) {
+  uint32_t cap = vm_arena_capacity(ctx_off);
   uint32_t aligned = (bytes + 7) & ((uint32_t)(~7));
   uint32_t used = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED));
-  if (bytes > DEFAULT_MAX_QUERY_MEMORY || aligned < bytes || used > DEFAULT_MAX_QUERY_MEMORY || aligned > DEFAULT_MAX_QUERY_MEMORY - used) {
+  uint32_t scratch = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED));
+  if (bytes > cap || aligned < bytes || used > cap || scratch > cap - used || aligned > cap - used - scratch) {
     return 0;
   }
   store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED), used + aligned);
   return arena_base + used;
 }
 
+uint32_t vm_scratch_alloc(uint32_t ctx_off, uint32_t arena_base, uint32_t bytes) {
+  uint32_t cap = vm_arena_capacity(ctx_off);
+  uint32_t aligned = (bytes + 7) & ((uint32_t)(~7));
+  uint32_t used = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED));
+  uint32_t scratch = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED));
+  if (bytes > cap || aligned < bytes || used > cap || scratch > cap - used || aligned > cap - used - scratch) {
+    return 0;
+  }
+  uint32_t next_scratch = scratch + aligned;
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), next_scratch);
+  return arena_base + (cap - next_scratch);
+}
+
+int32_t vm_oom_status(uint32_t ctx_off, uint32_t instr_pc) {
+  if (load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_RESULT_COUNT)) > 0) {
+    return vm_set_status(ctx_off, instr_pc, VM_STATUS_BUFFER_FULL);
+  }
+  return vm_set_status(ctx_off, instr_pc, VM_STATUS_ARENA_EXHAUSTED);
+}
+
+void vm_clear_ov_state(uint32_t ctx_off) {
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_DEST_OFF), 0);
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_CURR_PID), 0);
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_COPIED), 0);
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_TOTAL_LEN), 0);
+  store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_HOPS), 0);
+}
+
 void vm_reg_set_null(uint32_t reg_off) {
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 1);
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), TYPE_NULL);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_NONE);
   store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), 0);
   store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), 0LL);
   store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), 0);
@@ -400,6 +488,7 @@ void vm_reg_set_null(uint32_t reg_off) {
 void vm_reg_set_i32(uint32_t reg_off, int32_t val) {
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 0);
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), TYPE_INT32);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_NONE);
   store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), val);
   store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), webdb_f64_to_i64((double)(val)));
   store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), val);
@@ -411,6 +500,7 @@ void vm_reg_set_i64(uint32_t reg_off, int64_t val) {
   double as_f64 = ((double)(val));
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 0);
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), TYPE_INT64);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_NONE);
   store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), ((int32_t)(val)));
   store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), val);
   store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), as_f64);
@@ -421,6 +511,7 @@ void vm_reg_set_i64(uint32_t reg_off, int64_t val) {
 void vm_reg_set_f64(uint32_t reg_off, double val) {
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 0);
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), TYPE_FLOAT64);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_NONE);
   store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), webdb_f64_to_i32((double)(val)));
   store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), webdb_f64_to_i64((double)(val)));
   store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), val);
@@ -431,6 +522,7 @@ void vm_reg_set_f64(uint32_t reg_off, double val) {
 void vm_reg_set_slice(uint32_t reg_off, uint8_t col_type, uint32_t data_off, uint32_t data_len) {
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 0);
   store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), col_type);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_NONE);
   store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), 0);
   store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), 0LL);
   store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), 0);
@@ -438,8 +530,20 @@ void vm_reg_set_slice(uint32_t reg_off, uint8_t col_type, uint32_t data_off, uin
   store_u32((void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN), data_len);
 }
 
+void vm_reg_set_overflow(uint32_t reg_off, uint8_t col_type, uint32_t first_page_id, uint32_t total_len) {
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_IS_NULL), 0);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_TYPE), col_type);
+  store_u8((void *)(uintptr_t)(reg_off + VM_REG_FLAGS), VM_REG_FLAG_OVERFLOW);
+  store_i32((void *)(uintptr_t)(reg_off + VM_REG_I32), 0);
+  store_i64((void *)(uintptr_t)(reg_off + VM_REG_I64), 0LL);
+  store_f64((void *)(uintptr_t)(reg_off + VM_REG_F64), 0);
+  store_u32((void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF), first_page_id);
+  store_u32((void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN), total_len);
+}
+
 int32_t vm_load_overflow_column(uint32_t ctx_off, uint32_t reg_off, uint8_t col_type, uint32_t first_page_id, uint32_t total_len, uint32_t instr_pc) {
   if (total_len == 0 || first_page_id <= 1) {
+    vm_clear_ov_state(ctx_off);
     vm_reg_set_slice(reg_off, col_type, 0, 0);
     return VM_STATUS_RUNNING;
   }
@@ -447,61 +551,48 @@ int32_t vm_load_overflow_column(uint32_t ctx_off, uint32_t reg_off, uint8_t col_
   uint32_t page_to_slot_off = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PAGE_TO_SLOT_OFF));
   uint32_t page_to_slot_buckets = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PAGE_TO_SLOT_BUCKETS));
   uint32_t arena_base = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_ARENA_BASE_OFF));
-  uint32_t curr_pid = first_page_id;
-  uint32_t remaining = total_len;
-  uint32_t hops = 0;
-  while (curr_pid > 1 && remaining > 0) {
-    hops++;
-    if (hops > 65536) {
-      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
+  uint32_t dest_off = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_OV_DEST_OFF));
+  uint32_t curr_pid = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_OV_CURR_PID));
+  uint32_t copied = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_OV_COPIED));
+  uint32_t saved_total = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_OV_TOTAL_LEN));
+  uint32_t hops = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_OV_HOPS));
+  if (dest_off == 0 || saved_total != total_len) {
+    dest_off = vm_scratch_alloc(ctx_off, arena_base, total_len);
+    if (dest_off == 0) {
+      vm_clear_ov_state(ctx_off);
+      return vm_oom_status(ctx_off, instr_pc);
     }
+    curr_pid = first_page_id;
+    copied = 0;
+    hops = 0;
+    store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_DEST_OFF), dest_off);
+    store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_TOTAL_LEN), total_len);
+    store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_CURR_PID), curr_pid);
+    store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_COPIED), 0);
+    store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_HOPS), 0);
+  }
+  while (curr_pid > 1 && copied < total_len) {
     int32_t slot = buf_pool_get_resident_slot(page_to_slot_off, page_to_slot_buckets, curr_pid);
     if (slot < 0) {
+      store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_CURR_PID), curr_pid);
+      store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_COPIED), copied);
+      store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_OV_HOPS), hops);
       return vm_page_fault(ctx_off, instr_pc, curr_pid);
     }
+    hops++;
+    if (hops > 65536) {
+      vm_clear_ov_state(ctx_off);
+      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
+    }
     uint32_t page_off = slots_base + (slot) * PAGE_SIZE;
     if (load_u8((const void *)(uintptr_t)(page_off)) != PAGE_TYPE_OVERFLOW) {
+      vm_clear_ov_state(ctx_off);
       return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
     }
     uint32_t chunk_len = load_u16((const void *)(uintptr_t)(page_off + 2));
     uint32_t next_pid = load_u32((const void *)(uintptr_t)(page_off + 6));
     if (chunk_len == 0 || chunk_len > OVERFLOW_PAYLOAD_SIZE || next_pid == curr_pid) {
-      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-    }
-    if (chunk_len >= remaining) {
-      remaining = 0;
-    } else {
-      remaining -= chunk_len;
-    }
-    curr_pid = next_pid;
-  }
-  if (remaining > 0) {
-    return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-  }
-  uint32_t dest_off = vm_phys_alloc(ctx_off, arena_base, total_len);
-  if (dest_off == 0) {
-    store_i32((void *)(uintptr_t)(ctx_off + VM_CTX_STATUS), VM_STATUS_ARENA_EXHAUSTED);
-    return VM_STATUS_ARENA_EXHAUSTED;
-  }
-  curr_pid = first_page_id;
-  uint32_t copied = 0;
-  uint32_t copy_hops = 0;
-  while (curr_pid > 1 && copied < total_len) {
-    copy_hops++;
-    if (copy_hops > 65536) {
-      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-    }
-    int32_t slot = buf_pool_get_resident_slot(page_to_slot_off, page_to_slot_buckets, curr_pid);
-    if (slot < 0) {
-      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-    }
-    uint32_t page_off = slots_base + (slot) * PAGE_SIZE;
-    if (load_u8((const void *)(uintptr_t)(page_off)) != PAGE_TYPE_OVERFLOW) {
-      return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-    }
-    uint32_t chunk_len = load_u16((const void *)(uintptr_t)(page_off + 2));
-    uint32_t next_pid = load_u32((const void *)(uintptr_t)(page_off + 6));
-    if (chunk_len == 0 || chunk_len > OVERFLOW_PAYLOAD_SIZE || next_pid == curr_pid) {
+      vm_clear_ov_state(ctx_off);
       return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
     }
     if (copied + chunk_len > total_len) {
@@ -511,8 +602,25 @@ int32_t vm_load_overflow_column(uint32_t ctx_off, uint32_t reg_off, uint8_t col_
     copied += chunk_len;
     curr_pid = next_pid;
   }
+  vm_clear_ov_state(ctx_off);
+  if (copied < total_len) {
+    return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
+  }
   vm_reg_set_slice(reg_off, col_type, dest_off, copied);
   return VM_STATUS_RUNNING;
+}
+
+int32_t vm_ensure_reg_materialized(uint32_t ctx_off, uint32_t reg_off, uint32_t instr_pc) {
+  if (load_u8((const void *)(uintptr_t)(reg_off + VM_REG_IS_NULL)) != 0) {
+    return VM_STATUS_RUNNING;
+  }
+  if ((load_u8((const void *)(uintptr_t)(reg_off + VM_REG_FLAGS)) & VM_REG_FLAG_OVERFLOW) == 0) {
+    return VM_STATUS_RUNNING;
+  }
+  uint8_t col_type = load_u8((const void *)(uintptr_t)(reg_off + VM_REG_TYPE));
+  uint32_t first_pid = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF));
+  uint32_t total_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
+  return vm_load_overflow_column(ctx_off, reg_off, col_type, first_pid, total_len, instr_pc);
 }
 
 void vm_reg_copy(uint32_t dst_reg_off, uint32_t src_reg_off) {
@@ -526,11 +634,16 @@ int32_t vm_reg_clone_to_arena(uint32_t ctx_off, uint32_t arena_base, uint32_t ds
   uint8_t is_null = load_u8((const void *)(uintptr_t)(src_reg_off + VM_REG_IS_NULL));
   if (is_null != 0) 
     return 0;
+  if ((load_u8((const void *)(uintptr_t)(src_reg_off + VM_REG_FLAGS)) & VM_REG_FLAG_OVERFLOW) != 0) {
+    return -1;
+  }
   uint8_t r_type = load_u8((const void *)(uintptr_t)(src_reg_off + VM_REG_TYPE));
   if (r_type == TYPE_TEXT || r_type == TYPE_BLOB || r_type == TYPE_UUID || r_type == TYPE_ULID) {
     uint32_t d_off = load_u32((const void *)(uintptr_t)(src_reg_off + VM_REG_DATA_OFF));
     uint32_t d_len = load_u32((const void *)(uintptr_t)(src_reg_off + VM_REG_DATA_LEN));
-    if (d_len > 0 && d_off < arena_base) {
+    uint32_t phys_used = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED));
+    int32_t is_persistent = d_off >= arena_base && d_off < arena_base + phys_used ? 1 : 0;
+    if (d_len > 0 && is_persistent == 0) {
       uint32_t copy_off = vm_phys_alloc(ctx_off, arena_base, d_len);
       if (copy_off == 0) 
         return -1;
@@ -1026,27 +1139,27 @@ int32_t vm_utf8_char_count(uint32_t str_off, uint32_t byte_len) {
   return count;
 }
 
-void vm_str_case(uint32_t ctx_off, uint32_t arena_base, uint32_t src_reg_off, uint32_t dest_reg_off, int32_t to_upper) {
+int32_t vm_str_case(uint32_t ctx_off, uint32_t arena_base, uint32_t src_reg_off, uint32_t dest_reg_off, int32_t to_upper, uint32_t instr_pc) {
   if (load_u8((const void *)(uintptr_t)(src_reg_off + VM_REG_IS_NULL)) != 0) {
     vm_reg_set_null(dest_reg_off);
-    return;
+    return VM_STATUS_RUNNING;
   }
   uint32_t src_off = load_u32((const void *)(uintptr_t)(src_reg_off + VM_REG_DATA_OFF));
   uint32_t len = load_u32((const void *)(uintptr_t)(src_reg_off + VM_REG_DATA_LEN));
   if (len == 0) {
     vm_reg_set_slice(dest_reg_off, TYPE_TEXT, 0, 0);
-    return;
+    return VM_STATUS_RUNNING;
   }
-  uint32_t out_off = vm_phys_alloc(ctx_off, arena_base, len);
+  uint32_t out_off = vm_scratch_alloc(ctx_off, arena_base, len);
   if (out_off == 0) {
-    store_i32((void *)(uintptr_t)(ctx_off + VM_CTX_STATUS), VM_STATUS_ARENA_EXHAUSTED);
-    return;
+    return vm_oom_status(ctx_off, instr_pc);
   }
   for (uint32_t i = 0; i < len; i++) {
     int32_t ch = load_u8((const void *)(uintptr_t)(src_off + i));
     store_u8((void *)(uintptr_t)(out_off + i), (to_upper != 0 ? to_upper_char(ch) : to_lower_char(ch)));
   }
   vm_reg_set_slice(dest_reg_off, TYPE_TEXT, out_off, len);
+  return VM_STATUS_RUNNING;
 }
 
 void vm_str_trim(uint32_t src_reg_off, uint32_t dest_reg_off) {
@@ -1149,7 +1262,7 @@ uint32_t vm_format_i64_to_scratch(uint32_t scratch_off, int64_t val) {
   return out_len;
 }
 
-void vm_str_concat(uint32_t ctx_off, uint32_t arena_base, uint32_t start_reg, uint32_t num_regs, uint32_t dest_reg) {
+int32_t vm_str_concat(uint32_t ctx_off, uint32_t arena_base, uint32_t start_reg, uint32_t num_regs, uint32_t dest_reg, uint32_t instr_pc) {
   uint32_t total_len = 0;
   int32_t has_val = 0;
   uint32_t scratch = ctx_off + VM_CTX_SCRATCH_OFF;
@@ -1168,16 +1281,15 @@ void vm_str_concat(uint32_t ctx_off, uint32_t arena_base, uint32_t start_reg, ui
   uint32_t dest_off = vm_reg_off(ctx_off, dest_reg);
   if (has_val == 0) {
     vm_reg_set_null(dest_off);
-    return;
+    return VM_STATUS_RUNNING;
   }
   if (total_len == 0) {
     vm_reg_set_slice(dest_off, TYPE_TEXT, 0, 0);
-    return;
+    return VM_STATUS_RUNNING;
   }
-  uint32_t out_off = vm_phys_alloc(ctx_off, arena_base, total_len);
+  uint32_t out_off = vm_scratch_alloc(ctx_off, arena_base, total_len);
   if (out_off == 0) {
-    store_i32((void *)(uintptr_t)(ctx_off + VM_CTX_STATUS), VM_STATUS_ARENA_EXHAUSTED);
-    return;
+    return vm_oom_status(ctx_off, instr_pc);
   }
   uint32_t pos = 0;
   for (uint32_t i = 0; i < num_regs; i++) {
@@ -1199,6 +1311,7 @@ void vm_str_concat(uint32_t ctx_off, uint32_t arena_base, uint32_t start_reg, ui
     }
   }
   vm_reg_set_slice(dest_off, TYPE_TEXT, out_off, total_len);
+  return VM_STATUS_RUNNING;
 }
 
 double vm_math_abs(double x) {
@@ -1250,6 +1363,12 @@ int32_t vm_emit_raw_row(uint32_t ctx_off, uint32_t row_src_off, uint32_t row_len
   uint32_t out_target = RESULT_BUFFER_OFFSET + result_offset;
   store_u16((void *)(uintptr_t)(out_target), row_len);
   webdb_memcpy((void *)(uintptr_t)(out_target + 2), (const void *)(uintptr_t)(row_src_off), row_len);
+  if (row_len > 0) {
+    uint8_t raw_flags = load_u8((const void *)(uintptr_t)(out_target + 2));
+    if ((raw_flags & ROW_FLAG_HAS_ARENA_REF) != 0) {
+      store_u8((void *)(uintptr_t)(out_target + 2), (raw_flags - ROW_FLAG_HAS_ARENA_REF));
+    }
+  }
   store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_RESULT_OFFSET), result_offset + needed);
   store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_RESULT_COUNT), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_RESULT_COUNT)) + 1);
   return VM_STATUS_RUNNING;
@@ -1286,18 +1405,46 @@ uint8_t vm_infer_result_col_type(uint32_t ctx_off, uint32_t start_reg, uint32_t 
 }
 
 int32_t vm_serialize_and_emit_result_row(uint32_t ctx_off, uint32_t start_reg, uint32_t num_cols, uint32_t instr_pc) {
+  if (num_cols > 64) {
+    return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
+  }
+  uint32_t saved_phys_used = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED));
+  uint32_t has_buffer_pool = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_HAS_BUFFER_POOL));
+  uint32_t arena_base = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_ARENA_BASE_OFF));
+  uint8_t col_types[64];
+  uint8_t col_modes[64];
+  uint32_t arena_ptrs[64];
+  for (uint32_t c = 0; c < num_cols; c++) {
+    col_types[c] = 0;
+    col_modes[c] = 0;
+    arena_ptrs[c] = 0;
+  }
   uint32_t null_bitmap_bytes = (num_cols + 7) >> 3;
   uint32_t fixed_slice_size = 0;
   uint32_t var_col_count = 0;
-  uint32_t total_var_payload_size = 0;
+  uint32_t reserved_var_payload = 0;
   for (uint32_t c = 0; c < num_cols; c++) {
     uint8_t col_type = vm_infer_result_col_type(ctx_off, start_reg, num_cols, c);
+    col_types[c] = col_type;
     uint32_t reg_off = vm_reg_off(ctx_off, start_reg + c);
     uint8_t is_null = load_u8((const void *)(uintptr_t)(reg_off + VM_REG_IS_NULL));
     if (col_type == TYPE_TEXT || col_type == TYPE_BLOB) {
       var_col_count++;
       if (is_null == 0) {
-        total_var_payload_size += load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
+        uint8_t flags = load_u8((const void *)(uintptr_t)(reg_off + VM_REG_FLAGS));
+        if ((flags & VM_REG_FLAG_OVERFLOW) != 0) {
+          col_modes[c] = 1;
+          reserved_var_payload += OVERFLOW_DESCRIPTOR_SIZE;
+        } else {
+          uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
+          if (d_len <= OVERFLOW_DESCRIPTOR_SIZE) {
+            col_modes[c] = 0;
+            reserved_var_payload += d_len;
+          } else {
+            col_modes[c] = 2;
+            reserved_var_payload += OVERFLOW_DESCRIPTOR_SIZE;
+          }
+        }
       }
     } else     if (is_null == 0) {
       if (col_type == TYPE_INT32) {
@@ -1305,32 +1452,86 @@ int32_t vm_serialize_and_emit_result_row(uint32_t ctx_off, uint32_t start_reg, u
       } else       if (col_type == TYPE_INT64 || col_type == TYPE_FLOAT64) {
         fixed_slice_size += 8;
       } else       if (col_type == TYPE_UUID || col_type == TYPE_ULID) {
+        if ((load_u8((const void *)(uintptr_t)(reg_off + VM_REG_FLAGS)) & VM_REG_FLAG_OVERFLOW) != 0) {
+          int32_t mat_uuid_status = vm_ensure_reg_materialized(ctx_off, reg_off, instr_pc);
+          if (mat_uuid_status != VM_STATUS_RUNNING) {
+            return mat_uuid_status;
+          }
+        }
         fixed_slice_size += 16;
       }
     }
   }
   uint32_t var_offset_table_size = var_col_count * 4;
   uint32_t header_and_tables_size = 3 + null_bitmap_bytes + fixed_slice_size + var_offset_table_size;
-  uint32_t total_row_size = header_and_tables_size + total_var_payload_size;
+  uint32_t total_row_size = header_and_tables_size + reserved_var_payload;
+  for (uint32_t c = 0; c < num_cols; c++) {
+    if (col_modes[c] == 2) {
+      uint32_t reg_off = vm_reg_off(ctx_off, start_reg + c);
+      uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
+      if (d_len <= MAX_ROW_SIZE) {
+        uint32_t extra = d_len - OVERFLOW_DESCRIPTOR_SIZE;
+        if (total_row_size + extra <= MAX_ROW_SIZE) {
+          col_modes[c] = 0;
+          total_row_size += extra;
+        }
+      }
+    }
+  }
   uint32_t result_offset = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_RESULT_OFFSET));
   uint32_t needed = 2 + total_row_size;
-  if (needed > RESULT_BUFFER_SIZE) {
+  if (total_row_size > MAX_ROW_SIZE || needed > RESULT_BUFFER_SIZE) {
     return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
   }
   if (result_offset + needed > RESULT_BUFFER_SIZE) {
     return vm_set_status(ctx_off, instr_pc, VM_STATUS_BUFFER_FULL);
   }
+  uint8_t has_overflow = 0;
+  uint8_t has_arena_ref = 0;
+  for (uint32_t c = 0; c < num_cols; c++) {
+    if (col_modes[c] == 1) {
+      has_overflow = 1;
+    } else     if (col_modes[c] == 2) {
+      if (has_buffer_pool == 0) {
+        store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED), saved_phys_used);
+        return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
+      }
+      has_arena_ref = 1;
+      uint32_t reg_off = vm_reg_off(ctx_off, start_reg + c);
+      uint32_t d_off = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF));
+      uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
+      int32_t is_persistent = d_off >= arena_base && d_off < arena_base + saved_phys_used ? 1 : 0;
+      if (is_persistent != 0) {
+        arena_ptrs[c] = d_off;
+      } else {
+        uint32_t copy_off = vm_phys_alloc(ctx_off, arena_base, d_len);
+        if (copy_off == 0) {
+          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PHYS_ARENA_USED), saved_phys_used);
+          return vm_oom_status(ctx_off, instr_pc);
+        }
+        webdb_memcpy((void *)(uintptr_t)(copy_off), (const void *)(uintptr_t)(d_off), d_len);
+        arena_ptrs[c] = copy_off;
+      }
+    }
+  }
+  uint8_t row_flags = ROW_FLAG_ACTIVE;
+  if (has_overflow != 0) {
+    row_flags = (row_flags | ROW_FLAG_HAS_OVERFLOW);
+  }
+  if (has_arena_ref != 0) {
+    row_flags = (row_flags | ROW_FLAG_HAS_ARENA_REF);
+  }
   uint32_t out_target = RESULT_BUFFER_OFFSET + result_offset;
   store_u16((void *)(uintptr_t)(out_target), total_row_size);
   uint32_t row_start = out_target + 2;
-  store_u8((void *)(uintptr_t)(row_start + 0), 1);
+  store_u8((void *)(uintptr_t)(row_start + 0), row_flags);
   store_u16((void *)(uintptr_t)(row_start + 1), total_row_size);
   webdb_memset((void *)(uintptr_t)(row_start + 3), 0, null_bitmap_bytes);
   uint32_t current_fixed_offset = row_start + 3 + null_bitmap_bytes;
   uint32_t current_var_table_offset = current_fixed_offset + fixed_slice_size;
   uint32_t current_payload_rel_offset = header_and_tables_size;
   for (uint32_t c = 0; c < num_cols; c++) {
-    uint8_t col_type = vm_infer_result_col_type(ctx_off, start_reg, num_cols, c);
+    uint8_t col_type = col_types[c];
     uint32_t reg_off = vm_reg_off(ctx_off, start_reg + c);
     uint8_t is_null = load_u8((const void *)(uintptr_t)(reg_off + VM_REG_IS_NULL));
     if (is_null != 0) {
@@ -1342,13 +1543,28 @@ int32_t vm_serialize_and_emit_result_row(uint32_t ctx_off, uint32_t start_reg, u
         current_var_table_offset += 4;
       }
     } else     if (col_type == TYPE_TEXT || col_type == TYPE_BLOB) {
+      uint8_t mode = col_modes[c];
       uint32_t d_off = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF));
       uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
-      store_u16((void *)(uintptr_t)(current_var_table_offset), current_payload_rel_offset);
-      store_u16((void *)(uintptr_t)(current_var_table_offset + 2), d_len);
-      if (d_len > 0) {
-        webdb_memcpy((void *)(uintptr_t)(row_start + current_payload_rel_offset), (const void *)(uintptr_t)(d_off), d_len);
-        current_payload_rel_offset += d_len;
+      if (mode == 1) {
+        store_u16((void *)(uintptr_t)(current_var_table_offset), current_payload_rel_offset);
+        store_u16((void *)(uintptr_t)(current_var_table_offset + 2), (OVERFLOW_LEN_FLAG | OVERFLOW_DESCRIPTOR_SIZE));
+        store_u32((void *)(uintptr_t)(row_start + current_payload_rel_offset), d_off);
+        store_u32((void *)(uintptr_t)(row_start + current_payload_rel_offset + 4), d_len);
+        current_payload_rel_offset += OVERFLOW_DESCRIPTOR_SIZE;
+      } else       if (mode == 2) {
+        store_u16((void *)(uintptr_t)(current_var_table_offset), current_payload_rel_offset);
+        store_u16((void *)(uintptr_t)(current_var_table_offset + 2), (ARENA_REF_LEN_FLAG | OVERFLOW_DESCRIPTOR_SIZE));
+        store_u32((void *)(uintptr_t)(row_start + current_payload_rel_offset), arena_ptrs[c]);
+        store_u32((void *)(uintptr_t)(row_start + current_payload_rel_offset + 4), d_len);
+        current_payload_rel_offset += OVERFLOW_DESCRIPTOR_SIZE;
+      } else {
+        store_u16((void *)(uintptr_t)(current_var_table_offset), current_payload_rel_offset);
+        store_u16((void *)(uintptr_t)(current_var_table_offset + 2), d_len);
+        if (d_len > 0) {
+          webdb_memcpy((void *)(uintptr_t)(row_start + current_payload_rel_offset), (const void *)(uintptr_t)(d_off), d_len);
+          current_payload_rel_offset += d_len;
+        }
       }
       current_var_table_offset += 4;
     } else     if (col_type == TYPE_INT32) {
@@ -1365,12 +1581,16 @@ int32_t vm_serialize_and_emit_result_row(uint32_t ctx_off, uint32_t start_reg, u
     } else     if (col_type == TYPE_UUID) {
       uint32_t d_off = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF));
       uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
-      vm_uuid_encode_view(d_off, d_len, current_fixed_offset);
+      if (vm_uuid_encode_view(d_off, d_len, current_fixed_offset) != 0) {
+        webdb_memset((void *)(uintptr_t)(current_fixed_offset), 0, 16);
+      }
       current_fixed_offset += 16;
     } else     if (col_type == TYPE_ULID) {
       uint32_t d_off = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_OFF));
       uint32_t d_len = load_u32((const void *)(uintptr_t)(reg_off + VM_REG_DATA_LEN));
-      vm_ulid_encode_view(d_off, d_len, current_fixed_offset);
+      if (vm_ulid_encode_view(d_off, d_len, current_fixed_offset) != 0) {
+        webdb_memset((void *)(uintptr_t)(current_fixed_offset), 0, 16);
+      }
       current_fixed_offset += 16;
     }
   }
@@ -1512,7 +1732,10 @@ int32_t vm_sorter_insert_raw(uint32_t ctx_off, uint32_t arena_base, uint32_t sor
     store_u32((void *)(uintptr_t)(new_entry_off + 8), row_dst_off);
     store_u32((void *)(uintptr_t)(new_entry_off + 12), 0);
     for (uint32_t k = 0; k < num_keys; k++) {
-      vm_reg_clone_to_arena(ctx_off, arena_base, new_entry_off + 16 + (k << 5), vm_reg_off(ctx_off, start_reg + k));
+      if (vm_reg_clone_to_arena(ctx_off, arena_base, new_entry_off + 16 + (k << 5), vm_reg_off(ctx_off, start_reg + k)) < 0) {
+        store_i32((void *)(uintptr_t)(ctx_off + VM_CTX_STATUS), VM_STATUS_ARENA_EXHAUSTED);
+        return VM_STATUS_ARENA_EXHAUSTED;
+      }
     }
     webdb_memcpy((void *)(uintptr_t)(row_dst_off), (const void *)(uintptr_t)(row_offset), row_len);
     store_u32((void *)(uintptr_t)(ptrs_off), new_entry_off);
@@ -1556,7 +1779,10 @@ int32_t vm_sorter_insert_raw(uint32_t ctx_off, uint32_t arena_base, uint32_t sor
   store_u32((void *)(uintptr_t)(entry_off + 8), row_dst_off);
   store_u32((void *)(uintptr_t)(entry_off + 12), 0);
   for (uint32_t k = 0; k < num_keys; k++) {
-    vm_reg_clone_to_arena(ctx_off, arena_base, entry_off + 16 + (k << 5), vm_reg_off(ctx_off, start_reg + k));
+    if (vm_reg_clone_to_arena(ctx_off, arena_base, entry_off + 16 + (k << 5), vm_reg_off(ctx_off, start_reg + k)) < 0) {
+      store_i32((void *)(uintptr_t)(ctx_off + VM_CTX_STATUS), VM_STATUS_ARENA_EXHAUSTED);
+      return VM_STATUS_ARENA_EXHAUSTED;
+    }
   }
   webdb_memcpy((void *)(uintptr_t)(row_dst_off), (const void *)(uintptr_t)(row_offset), row_len);
   store_u32((void *)(uintptr_t)(ptrs_off + (entry_count << 2)), entry_off);

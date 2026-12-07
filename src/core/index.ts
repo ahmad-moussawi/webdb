@@ -99,6 +99,14 @@ import {
   compare_sorter_keys,
   fnv1a_32,
   VM_CTX_PHYS_ARENA_USED,
+  VM_CTX_PHYS_ARENA_FLOOR,
+  VM_CTX_SCRATCH_ARENA_USED,
+  VM_CTX_SORTERS_OFF,
+  VM_SORTER_SIZE,
+  VM_SRT_IS_OPEN,
+  VM_CTX_AGGS_OFF,
+  VM_AGG_SIZE,
+  VM_AGG_IS_OPEN,
   type VmStepFn,
   type WebDbCoreEngine,
 } from "./js/vm_host.js";
@@ -223,6 +231,16 @@ export {
   WEBDB_CORE_WASM_BASE64,
 } from "./wasm/embedded_wasm.js";
 
-export { VM_CTX_PHYS_ARENA_USED };
+export {
+  VM_CTX_PHYS_ARENA_USED,
+  VM_CTX_PHYS_ARENA_FLOOR,
+  VM_CTX_SCRATCH_ARENA_USED,
+  VM_CTX_SORTERS_OFF,
+  VM_SORTER_SIZE,
+  VM_SRT_IS_OPEN,
+  VM_CTX_AGGS_OFF,
+  VM_AGG_SIZE,
+  VM_AGG_IS_OPEN,
+};
 export { UuidCodec, UlidCodec } from "./js/codecs.c.js";
 

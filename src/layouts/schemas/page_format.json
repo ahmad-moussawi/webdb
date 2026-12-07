@@ -59,6 +59,11 @@
       "description": "0x8000: High bit in var-offset table length field indicating an OverflowDescriptor."
     },
     {
+      "name": "ARENA_REF_LEN_FLAG",
+      "value": 16384,
+      "description": "0x4000: Transient RESULT_BUFFER-only bit in var-offset table length field indicating an ArenaRefDescriptor."
+    },
+    {
       "name": "ROW_FLAG_ACTIVE",
       "value": 1,
       "description": "0x01: Record header flag indicating an active (non-deleted) row."
@@ -67,6 +72,11 @@
       "name": "ROW_FLAG_HAS_OVERFLOW",
       "value": 2,
       "description": "0x02: Record header flag indicating at least one column is stored in overflow pages."
+    },
+    {
+      "name": "ROW_FLAG_HAS_ARENA_REF",
+      "value": 4,
+      "description": "0x04: Transient RESULT_BUFFER-only record header flag indicating at least one column is stored as an ArenaRefDescriptor."
     }
   ],
   "layouts": [

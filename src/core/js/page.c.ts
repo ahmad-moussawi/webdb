@@ -10,8 +10,10 @@ import {
   PAGE_TYPE_OVERFLOW,
   OVERFLOW_DESCRIPTOR_SIZE,
   OVERFLOW_LEN_FLAG,
+  ARENA_REF_LEN_FLAG,
   ROW_FLAG_ACTIVE,
   ROW_FLAG_HAS_OVERFLOW,
+  ROW_FLAG_HAS_ARENA_REF,
   TABLE_INTERIOR_CELL_SIZE,
   MAX_TABLE_INTERIOR_CELLS,
   TABLE_INTERIOR_SPLIT_INDEX,
@@ -1115,6 +1117,8 @@ export function page_deserialize_row(
   arg3?: number | TableMeta | ColumnMeta[],
   selectedCols?: Set<string>,
   overflowDescriptorsOut?: OverflowDescriptorInfo[],
+  allowArenaRef: boolean = false,
+  arenaBaseOffset: number = 0,
 ): DbRow {
   let columns: ColumnMeta[];
   let view: DataView;
@@ -1260,7 +1264,33 @@ export function page_deserialize_row(
           const table_entry_offset = var_offset_table_start + (var_col_idx << 2);
           const rel_offset = view.getUint16(table_entry_offset, true);
           const len = view.getUint16(table_entry_offset + 2, true);
-          if ((len & OVERFLOW_LEN_FLAG) !== 0) {
+          const hasArenaRefFlag =
+            allowArenaRef && (record_flags & ROW_FLAG_HAS_ARENA_REF) !== 0;
+          const hasOverflowFlag = (record_flags & ROW_FLAG_HAS_OVERFLOW) !== 0;
+          if (hasArenaRefFlag && (len & ARENA_REF_LEN_FLAG) !== 0) {
+            if (
+              rel_offset < min_payload_rel_offset ||
+              rel_offset + OVERFLOW_DESCRIPTOR_SIZE > record_length ||
+              record_offset + rel_offset + OVERFLOW_DESCRIPTOR_SIZE > view.byteLength
+            ) {
+              return null as any;
+            }
+            const dataOff = view.getUint32(record_offset + rel_offset, true);
+            const dataLen = view.getUint32(record_offset + rel_offset + 4, true);
+            if (dataOff < arenaBaseOffset || dataOff + dataLen > view.byteLength) {
+              return null as any;
+            }
+            if (dataLen === 0) {
+              row[col.name] = "";
+            } else {
+              const text_bytes = new Uint8Array(
+                view.buffer,
+                view.byteOffset + dataOff,
+                dataLen,
+              );
+              row[col.name] = text_decoder.decode(text_bytes);
+            }
+          } else if (hasOverflowFlag && (len & OVERFLOW_LEN_FLAG) !== 0) {
             if (
               rel_offset < min_payload_rel_offset ||
               rel_offset + OVERFLOW_DESCRIPTOR_SIZE > record_length ||
@@ -1302,7 +1332,30 @@ export function page_deserialize_row(
           const table_entry_offset = var_offset_table_start + (var_col_idx << 2);
           const rel_offset = view.getUint16(table_entry_offset, true);
           const len = view.getUint16(table_entry_offset + 2, true);
-          if ((len & OVERFLOW_LEN_FLAG) !== 0) {
+          const hasArenaRefFlag =
+            allowArenaRef && (record_flags & ROW_FLAG_HAS_ARENA_REF) !== 0;
+          const hasOverflowFlag = (record_flags & ROW_FLAG_HAS_OVERFLOW) !== 0;
+          if (hasArenaRefFlag && (len & ARENA_REF_LEN_FLAG) !== 0) {
+            if (
+              rel_offset < min_payload_rel_offset ||
+              rel_offset + OVERFLOW_DESCRIPTOR_SIZE > record_length ||
+              record_offset + rel_offset + OVERFLOW_DESCRIPTOR_SIZE > view.byteLength
+            ) {
+              return null as any;
+            }
+            const dataOff = view.getUint32(record_offset + rel_offset, true);
+            const dataLen = view.getUint32(record_offset + rel_offset + 4, true);
+            if (dataOff < arenaBaseOffset || dataOff + dataLen > view.byteLength) {
+              return null as any;
+            }
+            const blob_bytes = new Uint8Array(dataLen);
+            if (dataLen > 0) {
+              blob_bytes.set(
+                new Uint8Array(view.buffer, view.byteOffset + dataOff, dataLen),
+              );
+            }
+            row[col.name] = blob_bytes;
+          } else if (hasOverflowFlag && (len & OVERFLOW_LEN_FLAG) !== 0) {
             if (
               rel_offset < min_payload_rel_offset ||
               rel_offset + OVERFLOW_DESCRIPTOR_SIZE > record_length ||
