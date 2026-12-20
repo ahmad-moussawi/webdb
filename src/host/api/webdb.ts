@@ -40,6 +40,9 @@ import {
   CompactResult,
   TableNotFoundError,
   TableAlreadyExistsError,
+  TableFlag,
+  CreateTableOptions,
+  ListTablesOptions,
   ColumnFlag,
   DataType,
   VmStatus,
@@ -593,10 +596,11 @@ export class WebDB implements IDatabaseQueryExecutor {
   async createTable(
     name: string,
     columns: ColumnDefinition[],
+    options?: CreateTableOptions,
   ): Promise<TableMeta> {
     this.assertWritable("createTable");
     return this.coordinator.leaseQueue.enqueue(
-      () => this._createTableInternal(name, columns),
+      () => this._createTableInternal(name, columns, options),
       this.currentLeaseId ?? undefined,
     );
   }
@@ -604,9 +608,10 @@ export class WebDB implements IDatabaseQueryExecutor {
   async createTableIfNotExists(
     name: string,
     columns: ColumnDefinition[],
+    options?: CreateTableOptions,
   ): Promise<TableMeta> {
     return this.coordinator.leaseQueue.enqueue(
-      () => this._createTableIfNotExistsInternal(name, columns),
+      () => this._createTableIfNotExistsInternal(name, columns, options),
       this.currentLeaseId ?? undefined,
     );
   }
@@ -614,16 +619,38 @@ export class WebDB implements IDatabaseQueryExecutor {
   private async _createTableIfNotExistsInternal(
     name: string,
     columns: ColumnDefinition[],
+    options?: CreateTableOptions,
   ): Promise<TableMeta> {
     if (await this._hasTableInternal(name)) {
       return this._getTableInternal(name);
     }
-    return this._createTableInternal(name, columns);
+    this.assertWritable("createTable");
+    return this._createTableInternal(name, columns, options);
+  }
+
+  private getResidentCatalogPager(): {
+    getPageBytes: (pageId: number) => Uint8Array;
+    markPageDirty: (pageId: number) => void;
+  } {
+    return {
+      getPageBytes: (pageId: number) => {
+        const slot = this.pool.getResidentSlot(pageId);
+        if (slot !== -1) return this.pool.getPageBytesInSlot(slot);
+        return new Uint8Array(PAGE_SIZE);
+      },
+      markPageDirty: (pageId: number) => {
+        const slot = this.pool.getResidentSlot(pageId);
+        if (slot !== -1) {
+          this.pool.markDirty(slot);
+        }
+      },
+    };
   }
 
   private async _createTableInternal(
     name: string,
     columns: ColumnDefinition[],
+    options?: CreateTableOptions,
   ): Promise<TableMeta> {
     this.validateIdentifier(name, "Table name");
     if (columns.length === 0) {
@@ -653,12 +680,13 @@ export class WebDB implements IDatabaseQueryExecutor {
     }
 
     const page1View = this.pool.getSlotDataView(0);
-    if (catalog_find_table_slot(page1View, name) !== -1) {
+    const residentPager = this.getResidentCatalogPager();
+    if (catalog_find_table_slot(page1View, name, residentPager) !== -1) {
       throw new TableAlreadyExistsError(name);
     }
 
     const needsTableOverflowPage =
-      catalog_find_free_table_slot(page1View) === -1 ? 1 : 0;
+      catalog_find_free_table_slot(page1View, 0, residentPager) === -1 ? 1 : 0;
     const numCatPages = Math.ceil(
       columns.length / MAX_COLUMNS_PER_CATALOG_PAGE,
     );
@@ -702,7 +730,8 @@ export class WebDB implements IDatabaseQueryExecutor {
 
     let table: TableMeta;
     try {
-      table = catalog_create_table(page1View, pager, name, columns);
+      const extraFlags = options?.system ? TableFlag.SYSTEM : 0;
+      table = catalog_create_table(page1View, pager, name, columns, extraFlags);
     } catch (err) {
       for (const pId of preAllocatedPages) {
         this.driver.forceUnpinPage(pId);
@@ -758,22 +787,23 @@ export class WebDB implements IDatabaseQueryExecutor {
   private async _getTableInternal(tableName: string): Promise<TableMeta> {
     const key = tableName.toLowerCase();
     const page1View = this.pool.getSlotDataView(0);
+    const residentPager = this.getResidentCatalogPager();
     const cached = this.tableMetaCache.get(key);
     if (
       cached &&
       (cached.name === tableName ||
-        catalog_find_table_slot(page1View, tableName) === -1)
+        catalog_find_table_slot(page1View, tableName, residentPager) === -1)
     ) {
       return cached;
     }
 
-    const slotIdx = catalog_find_table_slot(page1View, tableName);
+    const slotIdx = catalog_find_table_slot(page1View, tableName, residentPager);
 
     if (slotIdx === -1) {
       throw new TableNotFoundError(tableName);
     }
 
-    const desc = catalog_read_table_descriptor(page1View, slotIdx)!;
+    const desc = catalog_read_table_descriptor(page1View, slotIdx, residentPager)!;
     let catPageId = desc.colCatalogPageId;
 
     while (catPageId !== 0) {
@@ -786,27 +816,28 @@ export class WebDB implements IDatabaseQueryExecutor {
       catPageId = header.nextColCatalogPageId;
     }
 
-    const pager = {
-      getPageBytes: (pageId: number) => {
-        const slot = this.pool.getResidentSlot(pageId);
-        if (slot !== -1) return this.pool.getPageBytesInSlot(slot);
-        return new Uint8Array(PAGE_SIZE);
-      },
-    };
-    const meta = catalog_load_table_meta(page1View, pager, tableName);
+    const meta = catalog_load_table_meta(page1View, residentPager, tableName);
     this.tableMetaCache.set(key, meta);
     return meta;
   }
 
-  listTables(): Promise<TableMeta[]> {
+  listTables(options?: ListTablesOptions): Promise<TableMeta[]> {
     const callerTracker = getActiveLiveQueryTracker();
     notifyLiveQueryTableRead(this, "*");
+    const includeSystem = options?.includeSystem === true;
     const promise = this.coordinator.leaseQueue.enqueue(async () => {
       const page1View = this.pool.getSlotDataView(0);
-      const descriptors = catalog_list_table_descriptors(page1View);
+      const residentPager = this.getResidentCatalogPager();
+      const descriptors = catalog_list_table_descriptors(
+        page1View,
+        residentPager,
+      );
       const tables: TableMeta[] = [];
 
       for (const desc of descriptors) {
+        if (!includeSystem && (desc.flags & TableFlag.SYSTEM) !== 0) {
+          continue;
+        }
         tables.push(await this._getTableInternal(desc.name));
       }
 
@@ -831,19 +862,27 @@ export class WebDB implements IDatabaseQueryExecutor {
       return true;
     }
     const page1View = this.pool.getSlotDataView(0);
-    const slotIdx = catalog_find_table_slot(page1View, tableName);
+    const residentPager = this.getResidentCatalogPager();
+    const slotIdx = catalog_find_table_slot(page1View, tableName, residentPager);
     if (slotIdx !== -1) return true;
-    const descriptors = catalog_list_table_descriptors(page1View);
+    const descriptors = catalog_list_table_descriptors(page1View, residentPager);
     return descriptors.some((desc) => desc.name.toLowerCase() === key);
   }
 
-  getTableNames(): Promise<string[]> {
+  getTableNames(options?: ListTablesOptions): Promise<string[]> {
     const callerTracker = getActiveLiveQueryTracker();
     notifyLiveQueryTableRead(this, "*");
+    const includeSystem = options?.includeSystem === true;
     const promise = this.coordinator.leaseQueue.enqueue(async () => {
       const page1View = this.pool.getSlotDataView(0);
-      const descriptors = catalog_list_table_descriptors(page1View);
-      return descriptors.map((desc) => desc.name);
+      const residentPager = this.getResidentCatalogPager();
+      const descriptors = catalog_list_table_descriptors(
+        page1View,
+        residentPager,
+      );
+      return descriptors
+        .filter((desc) => includeSystem || (desc.flags & TableFlag.SYSTEM) === 0)
+        .map((desc) => desc.name);
     }, this.currentLeaseId ?? undefined);
     return trackLiveQueryPromise(promise, callerTracker);
   }
@@ -1210,18 +1249,20 @@ export class WebDB implements IDatabaseQueryExecutor {
     if (!exists) {
       return false;
     }
+    this.assertWritable("dropTable");
     await this._dropTableInternal(tableName);
     return true;
   }
 
   private async _dropTableInternal(tableName: string): Promise<void> {
     const page1View = this.pool.getSlotDataView(0);
-    const slotIdx = catalog_find_table_slot(page1View, tableName);
+    const residentPager = this.getResidentCatalogPager();
+    const slotIdx = catalog_find_table_slot(page1View, tableName, residentPager);
     if (slotIdx === -1) {
       throw new TableNotFoundError(tableName);
     }
 
-    const desc = catalog_read_table_descriptor(page1View, slotIdx)!;
+    const desc = catalog_read_table_descriptor(page1View, slotIdx, residentPager)!;
     this.tableMetaCache.delete(tableName.toLowerCase());
     this.tableTailPages.delete(desc.tableId);
     let tableColumns: ColumnMeta[] | undefined;

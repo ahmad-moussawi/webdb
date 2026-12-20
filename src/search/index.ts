@@ -1,7 +1,7 @@
 /**
  * @file Browser-native fuzzy & typo-tolerant search extension for WebDB.
  * Zero external dependencies: utilizes modern browser Intl.Segmenter, Unicode normalization,
- * and Damerau-Levenshtein distance for fast client-side full-text search.
+ * Damerau-Levenshtein distance, inverted-index BM25, and persisted FTS shadow tables.
  */
 
 import {
@@ -10,578 +10,86 @@ import {
   col,
   fn,
   type QueryBuilder,
+  type TableChangeEvent,
   type WebDB,
 } from '@ahmadmoussawi/webdb';
 
-// ============================================================================
-// 1. Text Normalization, Tokenization & Distance Primitives
-// ============================================================================
+export {
+  normalizeText,
+  tokenize,
+  ngrams,
+  wordNgrams,
+  ngramSimilarity,
+  damerauLevenshtein,
+  withinEdits,
+  defaultMaxDistance,
+  matchWord,
+  bestMatch,
+  escapeHtml,
+  highlight,
+  snippet,
+  wordCount,
+  scoreRow,
+  type MatchKind,
+  type MatchOptions,
+  type HighlightOptions,
+  type SnippetOptions,
+  type ScoreOptions,
+  type SearchFieldConfig,
+  type SearchHit,
+  type SearchResult,
+} from './primitives.ts';
 
-/**
- * Normalizes a text by trimming, lowercasing, and stripping Unicode diacritics/accents
- * (e.g. "Café" -> "cafe", "München" -> "munchen").
- */
-export function normalizeText(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  return String(value)
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
-}
+export {
+  BM25Index,
+  bm25Score,
+  computeBM25ScoreRow,
+  type BM25ConfigPayload,
+  type BM25IndexConfig,
+  type BM25SearchOptions,
+  type MultiScoreField,
+} from './bm25.ts';
 
-let cachedSegmenter: any = null;
-let cachedLocale = '';
+export {
+  FtsIndex,
+  FTS_SHADOW_TABLE_PREFIX,
+  getFtsShadowTableName,
+  createFtsIndex,
+  openFtsIndex,
+  dropFtsIndex,
+  listFtsIndexes,
+  type FtsIndexConfig,
+  type FtsOpenOptions,
+  type FtsSearchOptions,
+  type FtsIndexInfo,
+  type FtsIndexStats,
+} from './fts.ts';
 
-/**
- * Splits text into normalized, word-like tokens. Uses the browser's native
- * `Intl.Segmenter` where available, with a resilient Unicode regex fallback.
- */
-export function tokenize(value: unknown, locale: string = 'en'): string[] {
-  const norm = normalizeText(value);
-  if (!norm) return [];
-
-  if (typeof Intl !== 'undefined' && (Intl as any).Segmenter) {
-    try {
-      if (!cachedSegmenter || cachedLocale !== locale) {
-        cachedSegmenter = new (Intl as any).Segmenter(locale, { granularity: 'word' });
-        cachedLocale = locale;
-      }
-      const tokens: string[] = [];
-      for (const seg of cachedSegmenter.segment(norm)) {
-        if (seg.isWordLike) {
-          const w = seg.segment.trim();
-          if (w) tokens.push(w);
-        }
-      }
-      if (tokens.length > 0) return tokens;
-    } catch {
-      // Fall through to regex if Segmenter throws for an unsupported locale
-    }
-  }
-
-  // Unicode letter & number word matching fallback
-  return norm.match(/[\p{L}\p{N}]+/gu) ?? [];
-}
-
-/**
- * Splits text into character n-grams of length `n` (default: 3 / trigrams).
- * E.g., `ngrams("webdb", 3)` -> `["web", "ebd", "bdb"]`.
- * If `pad` is true, pads start and end with boundary markers `^` and `$`.
- */
-const MAX_NGRAM_SIZE = 64;
-
-export function ngrams(
-  value: unknown,
-  n: number = 3,
-  options?: { pad?: boolean; locale?: string }
-): string[] {
-  if (!Number.isInteger(n) || n <= 0 || n > MAX_NGRAM_SIZE) return [];
-  const norm = normalizeText(value);
-  if (!norm) return [];
-
-  const tokens = tokenize(norm, options?.locale);
-  const result: string[] = [];
-
-  for (const token of tokens) {
-    const text = options?.pad
-      ? `${'^'.repeat(Math.max(1, n - 1))}${token}${'$'.repeat(Math.max(1, n - 1))}`
-      : token;
-
-    if (text.length < n) {
-      result.push(text);
-      continue;
-    }
-
-    for (let i = 0; i <= text.length - n; i++) {
-      result.push(text.slice(i, i + n));
-    }
-  }
-
-  return result;
-}
-
-/**
- * Splits text into word-level n-grams (e.g. bigrams, trigrams).
- * E.g., `wordNgrams("Fast relational database in browser", 2)` ->
- * `["fast relational", "relational database", "database in", "in browser"]`.
- */
-export function wordNgrams(
-  value: unknown,
-  n: number = 2,
-  options?: { locale?: string }
-): string[] {
-  if (!Number.isInteger(n) || n <= 0 || n > MAX_NGRAM_SIZE) return [];
-  const tokens = tokenize(value, options?.locale);
-  if (tokens.length < n) return tokens.length > 0 ? [tokens.join(' ')] : [];
-
-  const result: string[] = [];
-  for (let i = 0; i <= tokens.length - n; i++) {
-    result.push(tokens.slice(i, i + n).join(' '));
-  }
-  return result;
-}
-
-/**
- * Computes Sørensen-Dice similarity coefficient (between 0.0 and 1.0)
- * using character n-grams between two strings.
- * Formula: 2 * |A ∩ B| / (|A| + |B|)
- */
-export function ngramSimilarity(
-  a: string,
-  b: string,
-  n: number = 3,
-  options?: { pad?: boolean }
-): number {
-  if (a === b) return 1.0;
-  if (!a || !b) return 0.0;
-
-  const gramsA = ngrams(a, n, options);
-  const gramsB = ngrams(b, n, options);
-
-  if (gramsA.length === 0 || gramsB.length === 0) return 0.0;
-
-  const countsA = new Map<string, number>();
-  for (const g of gramsA) {
-    countsA.set(g, (countsA.get(g) ?? 0) + 1);
-  }
-
-  let intersection = 0;
-  for (const g of gramsB) {
-    const count = countsA.get(g);
-    if (count && count > 0) {
-      intersection++;
-      countsA.set(g, count - 1);
-    }
-  }
-
-  return (2.0 * intersection) / (gramsA.length + gramsB.length);
-}
-
-/**
- * Computes the restricted Damerau-Levenshtein distance (Optimal String Alignment)
- * between two strings. Correctly accounts for insertions, deletions, substitutions,
- * and adjacent character transpositions (e.g. "tehs" -> "thes" = 1 edit).
- * Supports bounded early exit if distance exceeds maxDistance.
- */
-const MAX_DL_WORK = 4_000_000;
-
-export function damerauLevenshtein(
-  a: string,
-  b: string,
-  maxDistance: number = Infinity
-): number {
-  if (Number.isNaN(maxDistance)) return NaN;
-  if (a === b) return 0;
-  if (maxDistance < 0) return maxDistance + 1;
-  // Swap so `b` is the shorter string -> O(min(|a|, |b|)) memory
-  if (a.length < b.length) {
-    const tmp = a;
-    a = b;
-    b = tmp;
-  }
-  const la = a.length;
-  const lb = b.length;
-  if (la - lb > maxDistance) return maxDistance + 1;
-  if (lb === 0) return la <= maxDistance ? la : maxDistance + 1;
-
-  const isBounded = Number.isFinite(maxDistance);
-  const bound = isBounded ? Math.floor(maxDistance) : la;
-  const estWork = la * (isBounded ? Math.min(lb, 2 * bound + 1) : lb);
-  if (estWork > MAX_DL_WORK) {
-    throw new RangeError(
-      `damerauLevenshtein input exceeds maximum computation budget (${estWork} > ${MAX_DL_WORK}); pass a smaller maxDistance`,
-    );
-  }
-  const INF = bound + 1;
-
-  // Three rolling 1D Int32Array rows (O(min(|a|, |b|)) space) + Ukkonen diagonal band
-  let prevPrev = new Int32Array(lb + 1);
-  let prev = new Int32Array(lb + 1);
-  let curr = new Int32Array(lb + 1);
-
-  prevPrev.fill(INF);
-  for (let j = 0; j <= lb; j++) {
-    prev[j] = j <= bound ? j : INF;
-  }
-
-  for (let i = 1; i <= la; i++) {
-    const jStart = isBounded ? Math.max(1, i - bound) : 1;
-    const jEnd = isBounded ? Math.min(lb, i + bound) : lb;
-
-    curr[0] = i <= bound ? i : INF;
-    if (jStart > 1) {
-      curr[jStart - 1] = INF;
-    }
-    if (jEnd < lb) {
-      curr[jEnd + 1] = INF;
-    }
-
-    let rowMin = jStart === 1 ? curr[0] : INF;
-    const ai = a.charCodeAt(i - 1);
-    const aiPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
-
-    for (let j = jStart; j <= jEnd; j++) {
-      const bj = b.charCodeAt(j - 1);
-      const cost = ai === bj ? 0 : 1;
-      let minVal = prev[j] + 1; // deletion
-      const insVal = curr[j - 1] + 1; // insertion
-      if (insVal < minVal) minVal = insVal;
-      const subVal = prev[j - 1] + cost; // substitution
-      if (subVal < minVal) minVal = subVal;
-
-      // Adjacent transposition
-      if (
-        i > 1 &&
-        j > 1 &&
-        ai === b.charCodeAt(j - 2) &&
-        aiPrev === bj
-      ) {
-        const transVal = prevPrev[j - 2] + 1;
-        if (transVal < minVal) {
-          minVal = transVal;
-        }
-      }
-
-      curr[j] = minVal;
-      if (minVal < rowMin) rowMin = minVal;
-    }
-
-    if (isBounded && rowMin > bound) {
-      return maxDistance + 1;
-    }
-
-    const tmp = prevPrev;
-    prevPrev = prev;
-    prev = curr;
-    curr = tmp;
-  }
-
-  const dist = prev[lb];
-  return isBounded && dist > bound ? maxDistance + 1 : dist;
-}
-
-/**
- * Returns true if the Damerau-Levenshtein distance between a and b is <= max.
- */
-export function withinEdits(a: string, b: string, max: number): boolean {
-  return damerauLevenshtein(a, b, max) <= max;
-}
-
-/** Match classification: 0 = none, 1 = typo (fuzzy), 2 = prefix, 3 = exact. */
-export type MatchKind = 0 | 1 | 2 | 3;
-
-export interface MatchOptions {
-  /** Allow typo tolerance (Damerau-Levenshtein edit distance). Defaults to true. */
-  fuzzy?: boolean;
-  /** Allow prefix matching for typing-as-you-type. Defaults to true. */
-  prefix?: boolean;
-  /** Minimum token length required to trigger prefix matching. Defaults to 2. */
-  prefixMinLength?: number;
-  /** Maximum edit distance allowed, or a function resolving it per token. */
-  maxDistance?: number | ((token: string) => number);
-}
-
-/**
- * Standard default typo tolerance based on token length:
- * - < 4 chars: 0 edits (exact or prefix only)
- * - 4..7 chars: 1 edit
- * - >= 8 chars: 2 edits
- */
-export function defaultMaxDistance(token: string): number {
-  if (token.length < 4) return 0;
-  if (token.length < 8) return 1;
-  return 2;
-}
-
-/**
- * Evaluates the match quality between a word and a search token.
- */
-export function matchWord(
-  word: string,
-  token: string,
-  options?: MatchOptions
-): MatchKind {
-  if (!word || !token) return 0;
-  if (word === token) return 3;
-
-  const prefix = options?.prefix !== false;
-  const prefixMinLength = options?.prefixMinLength ?? 2;
-  if (prefix && token.length >= prefixMinLength && word.startsWith(token)) {
-    return 2;
-  }
-
-  const fuzzy = options?.fuzzy !== false;
-  if (fuzzy) {
-    const maxDist =
-      typeof options?.maxDistance === 'function'
-        ? options.maxDistance(token)
-        : typeof options?.maxDistance === 'number'
-          ? options.maxDistance
-          : defaultMaxDistance(token);
-
-    if (maxDist > 0 && damerauLevenshtein(word, token, maxDist) <= maxDist) {
-      return 1;
-    }
-  }
-
-  return 0;
-}
-
-/**
- * Finds the highest quality match between a list of document words and a search token.
- */
-export function bestMatch(
-  wordList: string[],
-  token: string,
-  options?: MatchOptions
-): MatchKind {
-  let result: MatchKind = 0;
-  for (const w of wordList) {
-    const m = matchWord(w, token, options);
-    if (m > result) {
-      result = m;
-      if (result === 3) break;
-    }
-  }
-  return result;
-}
+import {
+  encodeDocIdKey,
+  highlight,
+  normalizeFieldConfigs,
+  normalizeIdValue,
+  normalizeText,
+  scoreRow,
+  snippet,
+  wordCount,
+  ngramSimilarity,
+  type ScoreOptions,
+  type SearchFieldConfig,
+  type SearchHit,
+  type SearchResult,
+} from './primitives.ts';
+import { BM25Index, computeBM25ScoreRow, type MultiScoreField } from './bm25.ts';
+import {
+  createFtsIndex,
+  getFtsShadowTableName,
+  openFtsIndex,
+  type FtsIndex,
+} from './fts.ts';
 
 // ============================================================================
-// 2. Highlighting & Contextual Snippets
-// ============================================================================
-
-/** Escapes special HTML characters to prevent XSS in rendered snippets. */
-export function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-export interface HighlightOptions extends MatchOptions {
-  /** HTML tag used for matches. Defaults to 'mark'. */
-  tag?: string;
-  /** Optional CSS class applied to the tag. */
-  className?: string;
-  /** Locale for tokenization. Defaults to 'en'. */
-  locale?: string;
-}
-
-const SAFE_HIGHLIGHT_TAGS = new Set([
-  'mark',
-  'span',
-  'b',
-  'strong',
-  'em',
-  'i',
-  'u',
-  'code',
-  'small',
-  'ins',
-  'abbr',
-  'cite',
-  'kbd',
-  'samp',
-  'sub',
-  'sup',
-]);
-
-function sanitizeHighlightTag(tag?: string): string {
-  if (!tag || typeof tag !== 'string') return 'mark';
-  const normalized = tag.trim().toLowerCase();
-  if (SAFE_HIGHLIGHT_TAGS.has(normalized)) {
-    return normalized;
-  }
-  return 'mark';
-}
-
-const WORD_RE = /[\p{L}\p{N}]+/gu;
-
-/**
- * Wraps all words in text that match the search query with HTML highlight tags.
- * Output is safely HTML-escaped and safe for `v-html` or `dangerouslySetInnerHTML`.
- */
-export function highlight(
-  text: unknown,
-  query: unknown,
-  options?: HighlightOptions
-): string {
-  const source = String(text ?? '');
-  if (!source) return '';
-
-  const tokens = tokenize(query, options?.locale);
-  if (tokens.length === 0) {
-    return escapeHtml(source);
-  }
-
-  const tag = sanitizeHighlightTag(options?.tag);
-  const openTag = options?.className
-    ? `<${tag} class="${escapeHtml(options.className)}">`
-    : `<${tag}>`;
-  const closeTag = `</${tag}>`;
-
-  let out = '';
-  let last = 0;
-
-  for (const m of source.matchAll(WORD_RE)) {
-    const start = m.index ?? 0;
-    const word = m[0];
-    const normWord = normalizeText(word);
-
-    const isMatch = tokens.some((tok) => matchWord(normWord, tok, options) > 0);
-
-    out += escapeHtml(source.slice(last, start));
-    if (isMatch) {
-      out += `${openTag}${escapeHtml(word)}${closeTag}`;
-    } else {
-      out += escapeHtml(word);
-    }
-    last = start + word.length;
-  }
-
-  out += escapeHtml(source.slice(last));
-  return out;
-}
-
-export interface SnippetOptions extends HighlightOptions {
-  /** Target character length for the snippet. Defaults to 140. */
-  size?: number;
-  /** Ellipsis string appended/prepended when excerpted. Defaults to '…'. */
-  ellipsis?: string;
-}
-
-/**
- * Extracts a contextual window around the first matching term, wrapped in highlighted HTML.
- */
-export function snippet(
-  text: unknown,
-  query: unknown,
-  options?: SnippetOptions
-): string {
-  const source = String(text ?? '');
-  if (!source) return '';
-
-  const size = Math.max(0, options?.size ?? 140);
-  const ellipsis = escapeHtml(options?.ellipsis ?? '…');
-  const tokens = tokenize(query, options?.locale);
-
-  if (tokens.length === 0) {
-    if (source.length <= size) {
-      return highlight(source, '', options);
-    }
-    const truncated = source.slice(0, size).trimEnd();
-    return `${highlight(truncated, '', options)}${ellipsis}`;
-  }
-
-  let firstMatchIndex = -1;
-  let firstMatchLength = 0;
-
-  for (const m of source.matchAll(WORD_RE)) {
-    const word = m[0];
-    const normWord = normalizeText(word);
-    if (tokens.some((tok) => matchWord(normWord, tok, options) > 0)) {
-      firstMatchIndex = m.index ?? 0;
-      firstMatchLength = word.length;
-      break;
-    }
-  }
-
-  if (firstMatchIndex === -1) {
-    if (source.length <= size) {
-      return highlight(source, '', options);
-    }
-    const truncated = source.slice(0, size).trimEnd();
-    return `${highlight(truncated, '', options)}${ellipsis}`;
-  }
-
-  let start = Math.max(0, firstMatchIndex - Math.floor(size / 3));
-  let end = Math.min(source.length, start + size);
-
-  if (start > 0) {
-    const nextSpace = source.indexOf(' ', start);
-    if (nextSpace !== -1 && nextSpace < firstMatchIndex) {
-      start = nextSpace + 1;
-    }
-  }
-
-  if (end < source.length) {
-    const prevSpace = source.lastIndexOf(' ', end);
-    if (prevSpace > firstMatchIndex + firstMatchLength) {
-      end = prevSpace;
-    }
-  }
-
-  const excerpt = source.slice(start, end).trim();
-  const highlighted = highlight(excerpt, query, options);
-  const prefix = start > 0 ? ellipsis : '';
-  const suffix = end < source.length ? ellipsis : '';
-
-  return `${prefix}${highlighted}${suffix}`;
-}
-
-/** Counts words in a text string. */
-export function wordCount(text: unknown): number {
-  return (String(text ?? '').match(/\S+/g) ?? []).length;
-}
-
-// ============================================================================
-// 3. Multi-Field Relevance Scoring
-// ============================================================================
-
-export interface ScoreOptions extends MatchOptions {
-  /** If true, every query token must match in at least one field. Defaults to true. */
-  matchAll?: boolean;
-  locale?: string;
-}
-
-/**
- * Computes a relevance score across multiple document fields.
- * Weights: Exact = 10 * weight, Prefix = 6 * weight, Typo = 3 * weight.
- */
-export function scoreRow(
-  fieldValues: unknown[],
-  weights: number[],
-  query: unknown,
-  options?: ScoreOptions
-): number {
-  const tokens = tokenize(query, options?.locale);
-  if (tokens.length === 0) return 0;
-
-  const matchAll = options?.matchAll !== false;
-  const fieldTokenLists = fieldValues.map((v) => tokenize(v, options?.locale));
-
-  let totalScore = 0;
-  for (const token of tokens) {
-    let bestScoreForToken = 0;
-
-    for (let i = 0; i < fieldValues.length; i++) {
-      const weight = weights[i] ?? 1;
-      const kind = bestMatch(fieldTokenLists[i], token, options);
-      let score = 0;
-      if (kind === 3) score = 10 * weight;
-      else if (kind === 2) score = 6 * weight;
-      else if (kind === 1) score = 3 * weight;
-
-      if (score > bestScoreForToken) {
-        bestScoreForToken = score;
-      }
-    }
-
-    if (bestScoreForToken === 0 && matchAll) {
-      return 0;
-    }
-
-    totalScore += bestScoreForToken;
-  }
-
-  return totalScore;
-}
-
-// ============================================================================
-// 4. Low-Level UDF Registration & Expression Helpers (Option 1)
+// 1. Low-Level UDF Registration & Expression Helpers
 // ============================================================================
 
 function registerBatchUdf(
@@ -794,11 +302,6 @@ export function fuzzyScore(
   return fn('fuzzy_score', col(field), lit(query), lit(w), lit(f), lit(p));
 }
 
-export interface MultiScoreField {
-  name: string;
-  weight?: number;
-}
-
 /** Creates an expression calculating multi-field weighted search relevance. */
 export function multiFuzzyScore(
   fields: (string | MultiScoreField)[],
@@ -872,319 +375,9 @@ export function ngramSimilarityExpr(
   return fn('ngram_similarity', col(field), lit(query), lit(n));
 }
 
-/** Creates an expression computing multi-field BM25 relevance score. */
-export function bm25Score(
-  fields: (string | MultiScoreField)[],
-  query: string,
-  config?: BM25ConfigPayload
-): ExpressionBuilder {
-  const normFields = fields.map((f) =>
-    typeof f === 'string' ? { name: f, weight: 1 } : { name: f.name, weight: f.weight ?? 1 }
-  );
-  const cfgPayload: BM25ConfigPayload = {
-    weights: normFields.map((f) => f.weight),
-    k1: config?.k1 ?? 1.2,
-    b: config?.b ?? 0.75,
-    avgdl: config?.avgdl,
-    totalDocs: config?.totalDocs,
-    docFreqs: config?.docFreqs,
-    fuzzy: config?.fuzzy,
-  };
-  const cols = normFields.map((f) => col(f.name));
-  return fn('bm25_score', lit(query), lit(JSON.stringify(cfgPayload)), ...cols);
-}
-
-export interface BM25ConfigPayload {
-  k1?: number;
-  b?: number;
-  avgdl?: number;
-  totalDocs?: number;
-  weights?: number[];
-  docFreqs?: Record<string, number>;
-  fuzzy?: boolean;
-}
-
-/**
- * Computes BM25 score for a single row given pre-computed or estimated corpus parameters.
- */
-export function computeBM25ScoreRow(
-  query: unknown,
-  configJson: unknown,
-  fieldValues: unknown[]
-): number {
-  const q = String(query ?? '').trim();
-  if (!q) return 0;
-
-  let config: BM25ConfigPayload = {};
-  try {
-    config = typeof configJson === 'string' ? JSON.parse(configJson) : (configJson as any) ?? {};
-  } catch {
-    config = {};
-  }
-
-  const k1 = config.k1 ?? 1.2;
-  const b = config.b ?? 0.75;
-  const avgdl = config.avgdl && config.avgdl > 0 ? config.avgdl : 10;
-  const totalDocs = config.totalDocs && config.totalDocs > 0 ? config.totalDocs : 100;
-  const weights = Array.isArray(config.weights) ? config.weights : [];
-  const docFreqs = config.docFreqs ?? {};
-  const fuzzy = Boolean(config.fuzzy);
-
-  const queryTokens = tokenize(q);
-  if (queryTokens.length === 0) return 0;
-
-  let docLen = 0;
-  const fieldTokens: string[][] = [];
-  for (let i = 0; i < fieldValues.length; i++) {
-    const w = weights[i] ?? 1;
-    const tokens = tokenize(fieldValues[i]);
-    fieldTokens.push(tokens);
-    docLen += tokens.length * w;
-  }
-
-  return computeBM25TokensScore(
-    queryTokens,
-    fieldTokens,
-    weights,
-    docLen,
-    avgdl,
-    k1,
-    b,
-    fuzzy,
-    (qt) => {
-      const rawDf = Object.hasOwn(docFreqs, qt) ? docFreqs[qt] : undefined;
-      const df =
-        typeof rawDf === 'number' && Number.isFinite(rawDf) && rawDf >= 0
-          ? rawDf
-          : 1;
-      return Math.log(1 + Math.max(0, totalDocs - df + 0.5) / (df + 0.5));
-    }
-  );
-}
-
-function computeBM25TokensScore(
-  queryTokens: string[],
-  fieldTokens: string[][],
-  weights: number[],
-  docLen: number,
-  avgdl: number,
-  k1: number,
-  b: number,
-  fuzzy: boolean,
-  getIdf: (qt: string) => number
-): number {
-  let totalScore = 0;
-  for (const qt of queryTokens) {
-    let tf = 0;
-    for (let i = 0; i < fieldTokens.length; i++) {
-      const w = weights[i] ?? 1;
-      const tokens = fieldTokens[i];
-      for (const t of tokens) {
-        if (t === qt) {
-          tf += w;
-        } else if (fuzzy) {
-          if (t.startsWith(qt)) {
-            tf += w * 0.7;
-          } else if (withinEdits(t, qt, qt.length <= 4 ? 1 : 2)) {
-            tf += w * 0.5;
-          }
-        }
-      }
-    }
-
-    if (tf > 0) {
-      const idfVal = getIdf(qt);
-      const num = tf * (k1 + 1);
-      const denom = tf + k1 * (1 - b + b * (docLen / avgdl));
-      totalScore += idfVal * (num / denom);
-    }
-  }
-  return totalScore;
-}
-
 // ============================================================================
-// 5. BM25 (Best Matching 25) Probabilistic Index & Scoring
+// 2. High-Level SearchIndex Abstraction
 // ============================================================================
-
-export interface BM25IndexConfig<T = Record<string, unknown>> {
-  fields: (string | SearchFieldConfig)[];
-  idField?: string;
-  k1?: number; // default: 1.2
-  b?: number;  // default: 0.75
-  locale?: string;
-  fuzzy?: boolean;
-}
-
-/**
- * Standard BM25 corpus index computing Robertson-Spärck Jones IDF
- * and document length normalization for information retrieval.
- */
-export class BM25Index<T extends Record<string, unknown> = Record<string, unknown>> {
-  readonly fields: SearchFieldConfig[];
-  readonly idField: string;
-  readonly k1: number;
-  readonly b: number;
-  readonly locale: string;
-  readonly fuzzy: boolean;
-
-  private fieldWeights: number[];
-  private readonly boundIdf = (qt: string): number => this.idf(qt);
-  private docs: { id: any; row: T; fieldTokens: string[][]; length: number }[] = [];
-  private docFreqs = new Map<string, number>();
-  private avgdl: number = 0;
-  private totalLength: number = 0;
-
-  constructor(config: BM25IndexConfig<T>) {
-    this.idField = config.idField ?? 'id';
-    this.k1 = config.k1 ?? 1.2;
-    this.b = config.b ?? 0.75;
-    this.locale = config.locale ?? 'en';
-    this.fuzzy = config.fuzzy ?? false;
-    this.fields = (config.fields ?? []).map((f) =>
-      typeof f === 'string'
-        ? { name: f, weight: 1, highlight: false, snippet: false }
-        : {
-            name: f.name,
-            weight: f.weight ?? 1,
-            highlight: f.highlight ?? false,
-            snippet: f.snippet ?? false,
-          }
-    );
-    this.fieldWeights = this.fields.map((f) => f.weight ?? 1);
-  }
-
-  get totalDocuments(): number {
-    return this.docs.length;
-  }
-
-  get averageDocumentLength(): number {
-    return this.avgdl;
-  }
-
-  addDocuments(items: T[]): this {
-    for (const item of items) {
-      this.addDocument(item);
-    }
-    return this;
-  }
-
-  addDocument(row: T): this {
-    const id = (row as any)[this.idField];
-    const fieldTokens: string[][] = [];
-    let docLen = 0;
-    const seenTerms = new Set<string>();
-
-    for (let f = 0; f < this.fields.length; f++) {
-      const fieldConfig = this.fields[f];
-      const val = (row as any)[fieldConfig.name];
-      const tokens = tokenize(val, this.locale);
-      fieldTokens.push(tokens);
-      const w = this.fieldWeights[f];
-      docLen += tokens.length * w;
-
-      for (const t of tokens) {
-        seenTerms.add(t);
-      }
-    }
-
-    for (const term of seenTerms) {
-      this.docFreqs.set(term, (this.docFreqs.get(term) ?? 0) + 1);
-    }
-
-    this.docs.push({ id, row, fieldTokens, length: docLen });
-    this.totalLength += docLen;
-    this.avgdl = this.docs.length > 0 ? this.totalLength / this.docs.length : 0;
-    return this;
-  }
-
-  idf(term: string): number {
-    const N = this.docs.length;
-    const n = this.docFreqs.get(term) ?? 0;
-    return Math.log(1 + (N - n + 0.5) / (n + 0.5));
-  }
-
-  score(docIdx: number, queryTerms: string[]): number {
-    const d = this.docs[docIdx];
-    if (!d || queryTerms.length === 0) return 0;
-
-    return computeBM25TokensScore(
-      queryTerms,
-      d.fieldTokens,
-      this.fieldWeights,
-      d.length,
-      this.avgdl || 1,
-      this.k1,
-      this.b,
-      this.fuzzy,
-      this.boundIdf
-    );
-  }
-
-  search(queryString: string, options?: { limit?: number; threshold?: number }): SearchResult<T> {
-    const start = performance.now();
-    const q = queryString.trim();
-    if (!q) {
-      return {
-        hits: [],
-        total: 0,
-        query: queryString,
-        durationMs: performance.now() - start,
-      };
-    }
-
-    const queryTokens = tokenize(q, this.locale);
-    const threshold = options?.threshold ?? 0;
-    const hits: SearchHit<T>[] = [];
-
-    for (let i = 0; i < this.docs.length; i++) {
-      const d = this.docs[i];
-      const totalScore = this.score(i, queryTokens);
-
-      if (totalScore > threshold) {
-        const highlights: Record<string, string> = {};
-        const snippets: Record<string, string> = {};
-        for (const f of this.fields) {
-          const val = (d.row as any)[f.name];
-          if (f.highlight) {
-            highlights[f.name] = highlight(val, q, { fuzzy: this.fuzzy, prefix: true });
-          }
-          if (f.snippet) {
-            const size = typeof f.snippet === 'object' ? f.snippet.size : 140;
-            snippets[f.name] = snippet(val, q, { fuzzy: this.fuzzy, prefix: true, size });
-          }
-        }
-        hits.push({
-          id: d.id,
-          score: totalScore,
-          row: d.row,
-          highlights,
-          snippets,
-        });
-      }
-    }
-
-    hits.sort((a, b) => b.score - a.score);
-    const limited = options?.limit !== undefined ? hits.slice(0, options.limit) : hits;
-
-    return {
-      hits: limited,
-      total: hits.length,
-      query: queryString,
-      durationMs: performance.now() - start,
-    };
-  }
-}
-
-// ============================================================================
-// 6. High-Level SearchIndex Abstraction (Option 3)
-// ============================================================================
-
-export interface SearchFieldConfig {
-  name: string;
-  weight?: number;
-  highlight?: boolean;
-  snippet?: boolean | { size?: number };
-}
 
 export interface SearchIndexConfig<T = Record<string, unknown>> {
   db: WebDB;
@@ -1196,6 +389,14 @@ export interface SearchIndexConfig<T = Record<string, unknown>> {
     k1?: number;
     b?: number;
   };
+  persisted?:
+    | boolean
+    | {
+        name?: string;
+        autoSync?: boolean;
+        autoOptimizeThreshold?: number;
+        blockTargetBytes?: number;
+      };
   fuzzy?: boolean;
   prefix?: boolean;
   matchAll?: boolean;
@@ -1220,24 +421,23 @@ export interface SearchQueryOptions {
   emptyBehavior?: 'empty' | 'all';
 }
 
-export interface SearchHit<T = Record<string, unknown>> {
-  id: any;
-  score: number;
-  row: T;
-  highlights: Record<string, string>;
-  snippets: Record<string, string>;
-}
-
-export interface SearchResult<T = Record<string, unknown>> {
-  hits: SearchHit<T>[];
-  total: number;
-  query: string;
-  durationMs: number;
+function setSafeProp(obj: Record<string, any>, key: string, value: any): void {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = value;
+  }
 }
 
 /**
  * High-level search abstraction managing multi-column ranking, typo tolerance,
- * prefix matching, and automatic highlighting/snippets.
+ * prefix matching, cached/incrementally-maintained BM25 indexing, optional
+ * persisted FTS shadow tables, and automatic highlighting/snippets.
  */
 export class SearchIndex<T extends Record<string, unknown> = Record<string, unknown>> {
   readonly db: WebDB;
@@ -1245,7 +445,22 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
   readonly idField: string;
   readonly fields: SearchFieldConfig[];
   private tableColumns: string[] | null = null;
+  private tableColumnsSchemaVersion = -1;
+  private idColType?: DataType;
   private readonly config: SearchIndexConfig<T>;
+
+  // Cached in-memory BM25 state
+  private cachedBM25: BM25Index<T> | null = null;
+  private cachedSchemaVersion = -1;
+  private cacheDirty = true;
+  private cacheUnsubscribe: (() => void) | null = null;
+  private cacheBuildPromise: Promise<BM25Index<T>> | null = null;
+  private cacheMutationGen = 0;
+
+  // Persisted FTS state (when config.persisted is truthy)
+  private persistedFts: FtsIndex<T> | null = null;
+  private persistedFtsPromise: Promise<FtsIndex<T>> | null = null;
+  private isDestroyed = false;
 
   constructor(
     dbOrConfig: WebDB | SearchIndexConfig<T>,
@@ -1259,16 +474,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     this.db = config.db;
     this.table = config.table;
     this.idField = config.idField ?? 'id';
-    this.fields = (config.fields ?? []).map((f) =>
-      typeof f === 'string'
-        ? { name: f, weight: 1, highlight: false, snippet: false }
-        : {
-            name: f.name,
-            weight: f.weight ?? 1,
-            highlight: f.highlight ?? false,
-            snippet: f.snippet ?? false,
-          }
-    );
+    this.fields = normalizeFieldConfigs(config.fields);
 
     registerFuzzySearch(this.db);
   }
@@ -1277,10 +483,13 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
    * Initializes table metadata to discover all underlying table columns for projection.
    */
   async init(): Promise<this> {
-    if (!this.tableColumns) {
+    const currentSchema = this.db.getSyncState().schemaVersion;
+    if (!this.tableColumns || this.tableColumnsSchemaVersion !== currentSchema) {
       try {
         const meta = await this.db.getTable(this.table);
         this.tableColumns = meta.columns.map((c) => c.name);
+        this.idColType = meta.getColumn(this.idField)?.type;
+        this.tableColumnsSchemaVersion = currentSchema;
       } catch {
         this.tableColumns = [this.idField, ...this.fields.map((f) => f.name)];
       }
@@ -1378,6 +587,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
    * Builds an in-memory BM25 index from table rows (optionally pre-filtered).
    */
   async buildBM25Index(filter?: (qb: QueryBuilder) => QueryBuilder): Promise<BM25Index<T>> {
+    await this.init();
     let qb = this.db.from(this.table);
     if (filter) qb = filter(qb);
     const rows = (await qb.toArray()) as T[];
@@ -1388,9 +598,260 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
       b: this.config.bm25?.b,
       locale: this.config.locale,
       fuzzy: this.config.fuzzy,
+      prefix: this.config.prefix,
+      highlightTag: this.config.highlightTag,
+      highlightClass: this.config.highlightClass,
+      snippetLength: this.config.snippetLength,
+      snippetEllipsis: this.config.snippetEllipsis,
     });
-    bm25.addDocuments(rows);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (this.idColType !== undefined && Object.hasOwn(r, this.idField)) {
+        const normId = normalizeIdValue((r as any)[this.idField], this.idColType);
+        bm25.addDocument({ ...r, [this.idField]: normId });
+      } else {
+        bm25.addDocument(r);
+      }
+    }
     return bm25;
+  }
+
+  private _ensureBM25Subscription(): void {
+    if (this.cacheUnsubscribe) return;
+    this.cacheUnsubscribe = this.db.subscribe(this.table, (event: TableChangeEvent) => {
+      this.cacheMutationGen += 1;
+      if (
+        event.crossTab ||
+        event.origin === 'import' ||
+        event.origin === 'compact' ||
+        !event.changeset
+      ) {
+        this.cacheDirty = true;
+        return;
+      }
+
+      if (!this.cachedBM25 || this.cacheDirty) {
+        this.cacheDirty = true;
+        return;
+      }
+
+      if (event.schemaVersion !== this.cachedSchemaVersion) {
+        this.cacheDirty = true;
+        this.tableColumns = null;
+        this.tableColumnsSchemaVersion = -1;
+        return;
+      }
+
+      const tableLower = this.table.toLowerCase();
+      const changes = event.changeset.changes;
+      for (let i = 0; i < changes.length; i++) {
+        const rec = changes[i];
+        if (rec.table.toLowerCase() !== tableLower) continue;
+
+        if (rec.op === 'insert' && rec.newRow) {
+          const normId = normalizeIdValue(rec.newRow[this.idField], this.idColType);
+          const row =
+            this.idColType !== undefined && Object.hasOwn(rec.newRow, this.idField)
+              ? ({ ...rec.newRow, [this.idField]: normId } as T)
+              : (rec.newRow as T);
+          this.cachedBM25.addDocument(row);
+        } else if (rec.op === 'delete') {
+          const rawOldId = rec.oldRow
+            ? rec.oldRow[this.idField]
+            : Array.isArray(rec.pk)
+              ? null
+              : rec.pk;
+          const oldId = normalizeIdValue(rawOldId, this.idColType);
+          if (oldId !== null && oldId !== undefined) {
+            this.cachedBM25.removeDocument(oldId);
+          } else {
+            this.cacheDirty = true;
+            return;
+          }
+        } else if (rec.op === 'update' && rec.newRow) {
+          const oldId = rec.oldRow
+            ? normalizeIdValue(rec.oldRow[this.idField], this.idColType)
+            : null;
+          const newId = normalizeIdValue(rec.newRow[this.idField], this.idColType);
+          if (oldId === null && newId === null) {
+            // Cannot safely deduplicate null-ID updates in place
+            this.cacheDirty = true;
+            return;
+          }
+          if (
+            oldId !== null &&
+            (newId === null || encodeDocIdKey(oldId) !== encodeDocIdKey(newId))
+          ) {
+            this.cachedBM25.removeDocument(oldId);
+          }
+          if (newId !== null) {
+            const row =
+              this.idColType !== undefined && Object.hasOwn(rec.newRow, this.idField)
+                ? ({ ...rec.newRow, [this.idField]: newId } as T)
+                : (rec.newRow as T);
+            this.cachedBM25.updateDocument(row);
+          }
+        } else {
+          this.cacheDirty = true;
+          return;
+        }
+      }
+    });
+  }
+
+  private async _ensureCachedBM25(): Promise<BM25Index<T>> {
+    this._ensureBM25Subscription();
+
+    const currentSchemaVersion = this.db.getSyncState().schemaVersion;
+    if (
+      this.cachedBM25 &&
+      !this.cacheDirty &&
+      this.cachedSchemaVersion === currentSchemaVersion
+    ) {
+      return this.cachedBM25;
+    }
+
+    if (this.cacheBuildPromise) {
+      await this.cacheBuildPromise;
+      if (
+        this.cachedBM25 &&
+        !this.cacheDirty &&
+        this.cachedSchemaVersion === this.db.getSyncState().schemaVersion
+      ) {
+        return this.cachedBM25;
+      }
+    }
+
+    const doBuild = async (): Promise<BM25Index<T>> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const startGen = this.cacheMutationGen;
+        const startSchema = this.db.getSyncState().schemaVersion;
+        const built = await this.buildBM25Index();
+        if (
+          this.cacheMutationGen === startGen &&
+          this.db.getSyncState().schemaVersion === startSchema
+        ) {
+          this.cachedBM25 = built;
+          this.cachedSchemaVersion = startSchema;
+          this.cacheDirty = false;
+          return built;
+        }
+        // A mutation occurred while the scan was in flight; rebuild cleanly.
+        this.cachedBM25 = built;
+        this.cachedSchemaVersion = startSchema;
+        this.cacheDirty = true;
+      }
+      // Keep cacheDirty = true if all retry attempts raced with concurrent writes
+      this.cacheDirty = true;
+      return this.cachedBM25!;
+    };
+
+    this.cacheBuildPromise = doBuild().finally(() => {
+      this.cacheBuildPromise = null;
+    });
+
+    return this.cacheBuildPromise;
+  }
+
+  private _getPersistedIndexName(): string {
+    const p = this.config.persisted;
+    if (typeof p === 'object' && p.name) {
+      return p.name;
+    }
+    return this.table.replace(/[^a-zA-Z0-9_]/g, '_');
+  }
+
+  /**
+   * Returns the backing `FtsIndex` when `persisted` mode is enabled, or `null` otherwise.
+   */
+  async getFtsIndex(): Promise<FtsIndex<T> | null> {
+    if (!this.config.persisted) return null;
+    if (this.persistedFts) return this.persistedFts;
+    if (this.persistedFtsPromise) return this.persistedFtsPromise;
+
+    const p = this.config.persisted;
+    const pOpts = typeof p === 'object' ? p : {};
+    const name = this._getPersistedIndexName();
+    const shadowTable = getFtsShadowTableName(name);
+
+    const openOrCreate = async (): Promise<FtsIndex<T>> => {
+      const exists = await this.db.hasTable(shadowTable);
+      if (exists) {
+        return openFtsIndex<T>(this.db, name, {
+          autoSync: pOpts.autoSync,
+          autoOptimizeThreshold: pOpts.autoOptimizeThreshold,
+          blockTargetBytes: pOpts.blockTargetBytes,
+          highlightTag: this.config.highlightTag,
+          highlightClass: this.config.highlightClass,
+          snippetLength: this.config.snippetLength,
+          snippetEllipsis: this.config.snippetEllipsis,
+        });
+      }
+      return createFtsIndex<T>(this.db, {
+        name,
+        table: this.table,
+        fields: this.fields,
+        idField: this.idField,
+        k1: this.config.bm25?.k1,
+        b: this.config.bm25?.b,
+        locale: this.config.locale,
+        fuzzy: this.config.fuzzy,
+        prefix: this.config.prefix,
+        highlightTag: this.config.highlightTag,
+        highlightClass: this.config.highlightClass,
+        snippetLength: this.config.snippetLength,
+        snippetEllipsis: this.config.snippetEllipsis,
+        autoSync: pOpts.autoSync,
+        autoOptimizeThreshold: pOpts.autoOptimizeThreshold,
+        blockTargetBytes: pOpts.blockTargetBytes,
+      });
+    };
+
+    this.persistedFtsPromise = openOrCreate()
+      .then((fts) => {
+        if (this.isDestroyed) {
+          fts.close();
+          return fts;
+        }
+        this.persistedFts = fts;
+        return fts;
+      })
+      .finally(() => {
+        this.persistedFtsPromise = null;
+      });
+
+    return this.persistedFtsPromise;
+  }
+
+  /**
+   * Invalidates the cached in-memory BM25 index so the next search rebuilds it.
+   */
+  invalidateCache(): void {
+    this.cacheDirty = true;
+    this.cachedBM25 = null;
+    this.cachedSchemaVersion = -1;
+    this.tableColumns = null;
+    this.tableColumnsSchemaVersion = -1;
+  }
+
+  /**
+   * Detaches all subscriptions/hooks and releases cached search indexes.
+   */
+  destroy(): void {
+    this.isDestroyed = true;
+    if (this.cacheUnsubscribe) {
+      this.cacheUnsubscribe();
+      this.cacheUnsubscribe = null;
+    }
+    this.invalidateCache();
+    if (this.persistedFts) {
+      this.persistedFts.close();
+      this.persistedFts = null;
+    }
+  }
+
+  close(): void {
+    this.destroy();
   }
 
   /**
@@ -1404,7 +865,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     await this.init();
 
     const q = queryString.trim();
-    if (!q && (options?.emptyBehavior === 'empty')) {
+    if (!q && options?.emptyBehavior === 'empty') {
       return {
         hits: [],
         total: 0,
@@ -1413,30 +874,98 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
       };
     }
 
-    const algo = options?.algorithm ?? this.config.algorithm ?? 'fuzzy';
+    const algo =
+      options?.algorithm ??
+      this.config.algorithm ??
+      (this.config.persisted ? 'bm25' : 'fuzzy');
     if (algo === 'bm25') {
-      const bm25 = await this.buildBM25Index(options?.filter);
-      return bm25.search(queryString, {
+      if (!q) {
+        // emptyBehavior === 'all'
+        const qb = this.buildQuery('', options);
+        const rows = (await qb.toArray()) as Record<string, any>[];
+        const hits: SearchHit<T>[] = rows.map((r) => ({
+          id: Object.hasOwn(r, this.idField) ? r[this.idField] : undefined,
+          score: 0,
+          row: r as T,
+          highlights: {},
+          snippets: {},
+        }));
+        return {
+          hits,
+          total: hits.length,
+          query: queryString,
+          durationMs: performance.now() - start,
+        };
+      }
+
+      if (this.config.persisted) {
+        const fts = await this.getFtsIndex();
+        return fts!.search(queryString, {
+          limit: options?.limit,
+          offset: options?.offset,
+          threshold: options?.threshold ?? this.config.threshold,
+          fuzzy: options?.fuzzy,
+          prefix: options?.prefix,
+          columns: options?.columns,
+          filter: options?.filter,
+        });
+      }
+
+      const bm25 = await this._ensureCachedBM25();
+      let allowedIdKeys: Set<string> | undefined;
+      if (options?.filter) {
+        const hasIdCol = this.tableColumns?.includes(this.idField) ?? false;
+        if (!hasIdCol) {
+          const filteredBm25 = await this.buildBM25Index(options.filter);
+          return filteredBm25.search(queryString, {
+            limit: options?.limit,
+            offset: options?.offset,
+            threshold: options?.threshold ?? this.config.threshold,
+            fuzzy: options?.fuzzy,
+            prefix: options?.prefix,
+          });
+        }
+        const idRows = (await options
+          .filter(this.db.from(this.table).select([this.idField]))
+          .toArray()) as Record<string, any>[];
+        allowedIdKeys = new Set<string>();
+        for (let i = 0; i < idRows.length; i++) {
+          allowedIdKeys.add(
+            encodeDocIdKey(normalizeIdValue(idRows[i][this.idField], this.idColType))
+          );
+        }
+      }
+
+      const bm25Result = bm25.search(queryString, {
         limit: options?.limit,
+        offset: options?.offset,
         threshold: options?.threshold ?? this.config.threshold,
+        fuzzy: options?.fuzzy,
+        prefix: options?.prefix,
+        allowedIdKeys,
       });
+
+      if (options?.columns) {
+        const reqCols = options.columns;
+        const trimmedHits = bm25Result.hits.map((h) => {
+          const outRow: Record<string, any> = {};
+          if (!reqCols.includes(this.idField)) {
+            setSafeProp(outRow, this.idField, (h.row as any)[this.idField]);
+          }
+          for (let ci = 0; ci < reqCols.length; ci++) {
+            const cName = reqCols[ci];
+            setSafeProp(outRow, cName, (h.row as any)[cName]);
+          }
+          return { ...h, row: outRow as T };
+        });
+        return { ...bm25Result, hits: trimmedHits };
+      }
+
+      return bm25Result;
     }
 
     const qb = this.buildQuery(queryString, options);
     const rows = (await qb.toArray()) as Record<string, any>[];
-
-    const setSafeProp = (obj: Record<string, any>, key: string, value: any) => {
-      if (key === '__proto__') {
-        Object.defineProperty(obj, key, {
-          value,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      } else {
-        obj[key] = value;
-      }
-    };
 
     const hits: SearchHit<T>[] = rows.map((r) => {
       const id = Object.hasOwn(r, this.idField) ? r[this.idField] : undefined;
@@ -1487,7 +1016,7 @@ export function createSearchIndex<T extends Record<string, unknown> = Record<str
 }
 
 // ============================================================================
-// 6. In-Memory Search Utility
+// 3. In-Memory Search Utility
 // ============================================================================
 
 export interface InMemorySearchOptions<T> extends ScoreOptions {
@@ -1566,11 +1095,19 @@ export function searchInMemory<T extends Record<string, any>>(
       b: options.bm25?.b,
       locale: options.locale,
       fuzzy: options.fuzzy,
+      prefix: options.prefix,
+      highlightTag: options.tag,
+      highlightClass: options.className,
+      snippetLength: options.snippetLength,
+      snippetEllipsis: options.snippetEllipsis,
     });
     bm25.addDocuments(items);
     return bm25.search(queryString, {
       limit: options.limit,
+      offset: options.offset,
       threshold: options.threshold,
+      fuzzy: options.fuzzy,
+      prefix: options.prefix,
     });
   }
 

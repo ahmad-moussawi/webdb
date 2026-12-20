@@ -78,7 +78,7 @@
       "require": "./dist/migrations.cjs"
     },
     "./search": {
-      "types": "./dist/search.d.ts",
+      "types": "./dist/search/index.d.ts",
       "import": "./dist/search.js",
       "require": "./dist/search.cjs"
     },

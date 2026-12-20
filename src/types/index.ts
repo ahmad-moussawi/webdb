@@ -392,6 +392,14 @@ export interface IndexOptions {
   name?: string;
 }
 
+export interface CreateTableOptions {
+  system?: boolean;
+}
+
+export interface ListTablesOptions {
+  includeSystem?: boolean;
+}
+
 export interface TransactionOptions {
   origin?: 'local' | 'remote' | string;
   meta?: Record<string, any>;

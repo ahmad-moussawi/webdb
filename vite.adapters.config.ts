@@ -25,10 +25,10 @@ export default defineConfig({
             content,
           };
         }
-        if (filePath.endsWith('search/index.d.ts')) {
+        if (rel.startsWith('search/')) {
           return {
-            filePath: resolve(__dirname, 'dist/search.d.ts'),
-            content,
+            filePath,
+            content: content.replace(/((?:from|import)\s*\(?\s*['"]\.\.?\/[^'"]+)\.ts(['"])/g, '$1.js$2'),
           };
         }
         if (filePath.endsWith('intl/index.d.ts')) {

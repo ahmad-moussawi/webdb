@@ -1545,6 +1545,7 @@ export function catalog_create_table(
   pager: IPageProvider,
   name: string,
   column_def: ColumnDefinition[],
+  extra_flags: number = 0,
 ): TableMeta {
   if (column_def.length === 0) {
     throw new Error("Table must have at least one column");
@@ -1729,7 +1730,7 @@ export function catalog_create_table(
     rootPageId: root_page_id,
     colCatalogPageId: first_catalog_page_id,
     name,
-    flags: TableFlag.ACTIVE,
+    flags: TableFlag.ACTIVE | extra_flags,
     rowCountEstimate: 0,
     autoIncNext: 1n,
     tailPageId: root_page_id,
