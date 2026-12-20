@@ -2,7 +2,7 @@
 
 <DemoBanner demo="search" />
 
-WebDB features an official, browser-native search extension via **`@ahmadmoussawi/webdb/search`**. Instead of bundling megabytes of heavy C search libraries or creating complex shadow tables, it leverages modern web platform primitives (`Intl.Segmenter` for word segmentation, Unicode normalization for accent stripping, and bounded Damerau-Levenshtein distance) paired with WebDB's query builder and vectorized execution.
+WebDB features an official, browser-native search extension via **`@ahmadmoussawi/webdb/search`**. By default it queries your table directly without creating shadow tables, leveraging modern web platform primitives (`Intl.Segmenter` for word segmentation, Unicode normalization for accent stripping, and bounded Damerau-Levenshtein distance) paired with WebDB's query builder and vectorized execution. When you need pre-indexed offline `.webdb` snapshots, it also offers opt-in persisted FTS shadow tables (`createFtsIndex` / `persisted: true`).
 
 This demo demonstrates **multi-field relevance ranking, typo tolerance, accent-insensitive matching, and highlighted snippets**, all driven in real time by a **[live query](/guides/live-queries-and-frameworks)** as you type.
 
@@ -48,7 +48,7 @@ export const articleSearch = createSearchIndex(db, {
 ```
 
 Key features configured here:
-- **Zero Storage Overhead**: No separate shadow tables or index tables are created. It queries your existing `articles` table directly.
+- **Zero Storage Overhead (Default Mode)**: In the default fuzzy mode used by this demo, no shadow tables or index tables are created — it queries your existing `articles` table directly. (For large pre-indexed snapshots, see [Persisted FTS](/guides/fuzzy-search#persisted-fts-inside-webdb-snapshots-ftsindex).)
 - **Field Weights**: Matches in `title` (weight 10) outrank matches in `tags` (weight 5), which outrank `body` (weight 1).
 - **Automated Highlighting & Snippets**: Setting `highlight: true` generates safe `<mark>` tags around matches, while `snippet: true` extracts a bounded contextual excerpt (~140 characters).
 - **Always 100% in Sync**: Because it operates directly over table rows, new inserts or edits are searchable immediately without background re-indexing.

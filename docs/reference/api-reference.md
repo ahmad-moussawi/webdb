@@ -47,14 +47,14 @@ import {
 
 | Method                          | Signature                                                                                            | Description                                                                                       |
 | :------------------------------ | :--------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
-| **`db.createTable`**            | `createTable(name: string, columns: ColumnDefinition[]): Promise<TableMeta>`                         | Creates a new table and persists its schema.                                                      |
-| **`db.createTableIfNotExists`** | `createTableIfNotExists(name: string, columns: ColumnDefinition[]): Promise<TableMeta>`             | Idempotently creates a table if absent; returns existing metadata without error if present.       |
+| **`db.createTable`**            | `createTable(name: string, columns: ColumnDefinition[], options?: CreateTableOptions): Promise<TableMeta>` | Creates a new table and persists its schema (`{ system: true }` marks it with `TableFlag.SYSTEM`). |
+| **`db.createTableIfNotExists`** | `createTableIfNotExists(name: string, columns: ColumnDefinition[], options?: CreateTableOptions): Promise<TableMeta>` | Idempotently creates a table if absent; returns existing metadata without error if present. |
 | **`db.getTable`**               | `getTable(tableName: string): Promise<TableMeta>`                                                    | Returns metadata for `tableName` (throws `TableNotFoundError` if missing).                        |
 | **`db.hasTable`**               | `hasTable(tableName: string): Promise<boolean>`                                                     | Checks whether a table exists in the database catalog.                                           |
-| **`db.getTableNames`**          | `getTableNames(): Promise<string[]>`                                                                 | Returns list of all active table names in $O(1)$ time without decoding column descriptor chains.  |
+| **`db.getTableNames`**          | `getTableNames(options?: ListTablesOptions): Promise<string[]>`                                      | Returns list of active table names (excludes `TableFlag.SYSTEM` tables unless `{ includeSystem: true }`). |
 | **`db.hasColumn`**              | `hasColumn(tableName: string, columnName: string): Promise<boolean>`                                 | Checks whether a column exists on a table (returns `false` if table is absent).                   |
 | **`db.hasIndex`**               | `hasIndex(tableName: string, indexOrCols: string \| string[]): Promise<boolean>`                    | Checks whether an index exists by name or column sequence.                                        |
-| **`db.listTables`**             | `listTables(): Promise<TableMeta[]>`                                                                 | Lists full metadata for all tables in the database.                                              |
+| **`db.listTables`**             | `listTables(options?: ListTablesOptions): Promise<TableMeta[]>`                                      | Lists full metadata for tables in the database (excludes `TableFlag.SYSTEM` tables unless `{ includeSystem: true }`). |
 | **`db.dropTable`**              | `dropTable(tableName: string): Promise<void>`                                                        | Drops a table, frees its pages, and removes all of its indexes.                                   |
 | **`db.dropTableIfExists`**      | `dropTableIfExists(tableName: string): Promise<boolean>`                                            | Idempotently drops a table if present; returns `false` without error if absent.                   |
 | **`db.renameTable`**            | `renameTable(oldName: string, newName: string): Promise<TableMeta>`                                  | Renames a table in $O(1)$ time and updates auto-named indexes.                                    |
@@ -254,7 +254,7 @@ Zero-dependency browser-native full-text and typo-tolerant search extension powe
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| **`SearchIndex`** | `new SearchIndex(db, config)` | High-level search manager coordinating field weighting, ranking, snippets, and highlights. Has `.search(q, opts)` and `.buildQuery(q, opts)`. |
+| **`SearchIndex`** | `new SearchIndex(db, config)` | High-level search manager coordinating field weighting, ranking, snippets, highlights, cached BM25 mode (`invalidateCache()`, `destroy()`), and optional `persisted` FTS backing (`getFtsIndex()`). |
 | **`createSearchIndex`** | `createSearchIndex(db, config)` | Factory function returning a `SearchIndex` instance. |
 | **`registerFuzzySearch`** | `registerFuzzySearch(db: WebDB): void` | Registers low-level UDFs (`fuzzy`, `fuzzy_score`, `search_score`, `highlight`, `snippet`, `word_count`, `normalize_text`). |
 | **`fuzzyMatch`** | `fuzzyMatch(field, query, options?): ExpressionBuilder` | QueryBuilder helper for `.where()` filtering with typo tolerance. |
@@ -263,8 +263,14 @@ Zero-dependency browser-native full-text and typo-tolerant search extension powe
 | **`highlightExpr`** | `highlightExpr(field, query, options?): ExpressionBuilder` | QueryBuilder expression projecting HTML-escaped text with `<mark>` tags around matches. |
 | **`snippetExpr`** | `snippetExpr(field, query, options?): ExpressionBuilder` | QueryBuilder expression projecting highlighted context excerpts around matches with ellipses. |
 | **`searchInMemory`** | `searchInMemory(items, query, options): SearchResult<T>` | Pure in-memory search utility over arbitrary JavaScript arrays without touching the database. |
-| **`BM25Index`** | `new BM25Index(config)` | Probabilistic BM25 index with Robertson-Spärck Jones IDF and document length normalization. |
+| **`BM25Index`** | `new BM25Index(config)` | Inverted-index BM25 scorer with Robertson-Spärck Jones IDF, exact/prefix/fuzzy vocab caches, and incremental CRUD (`addDocument`, `updateDocument`, `removeDocument`, `hasDocument`, `clear`). |
 | **`bm25Score`** | `bm25Score(fields, query, config?): ExpressionBuilder` | QueryBuilder expression computing multi-field BM25 score. |
+| **`FtsIndex`** | `new FtsIndex(db, meta, options?)` | Persisted inverted FTS index stored in a `TableFlag.SYSTEM` shadow table (`_webdb_fts_<name>`) with lazy block loading and ACID delta sync (`.search()`, `.rebuild()`, `.optimize()`, `.stats()`, `.close()`, `.drop()`). |
+| **`createFtsIndex`** | `createFtsIndex(db, config): Promise<FtsIndex<T>>` | Creates a persisted FTS shadow-table index, builds sorted binary term blocks, and attaches incremental ACID sync hooks. |
+| **`openFtsIndex`** | `openFtsIndex(db, nameOrSelector, options?): Promise<FtsIndex<T>>` | Opens an existing persisted FTS index by name or `{ table }` with zero writes (works on `readOnly` snapshots). |
+| **`dropFtsIndex`** | `dropFtsIndex(db, name): Promise<boolean>` | Drops a persisted FTS index's backing `_webdb_fts_<name>` shadow table. |
+| **`listFtsIndexes`** | `listFtsIndexes(db): Promise<FtsIndexInfo[]>` | Lists metadata for all persisted FTS indexes stored in the database. |
+| **`getFtsShadowTableName`** | `getFtsShadowTableName(name): string` | Validates an FTS index name and returns its `_webdb_fts_<name>` shadow table name. |
 | **`ngrams`** | `ngrams(val: unknown, n = 3, options?): string[]` | Splits text into character n-grams (e.g. trigrams) with optional boundary padding. |
 | **`wordNgrams`** | `wordNgrams(val: unknown, n = 2, options?): string[]` | Splits text into word-level n-grams (e.g. bigrams) for phrase searching. |
 | **`ngramSimilarity`** | `ngramSimilarity(a, b, n = 3, options?): number` | Computes Sørensen-Dice similarity coefficient (0.0 to 1.0) over character n-grams. |

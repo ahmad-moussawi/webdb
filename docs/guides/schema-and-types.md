@@ -101,22 +101,31 @@ if (await db.hasTable("users")) {
 
 ### Fast Table Name Listing (`db.getTableNames`)
 
-Returns an array of string table names. This is an $O(1)$-per-table call that reads only Page 1 active table descriptors without decoding column catalog chains:
+Returns an array of string table names. This is an $O(1)$-per-table call that reads only active table descriptors without decoding column catalog chains. Internal system tables (marked with `TableFlag.SYSTEM`, such as persisted FTS shadow tables `_webdb_fts_*`) are hidden by default:
 
 ```typescript
 const tableNames = await db.getTableNames();
 console.log(tableNames); // ['users', 'orders', 'items']
+
+// Include hidden system tables when inspecting internals:
+const allTableNames = await db.getTableNames({ includeSystem: true });
 ```
 
 ### Idempotent Table Creation (`db.createTableIfNotExists`)
 
-Creates the table if it does not already exist, or returns the existing table's metadata without throwing `TableAlreadyExistsError`:
+Creates the table if it does not already exist, or returns the existing table's metadata without throwing `TableAlreadyExistsError`. Both `createTable` and `createTableIfNotExists` accept `{ system: true }` to flag internal system tables (`TableFlag.SYSTEM`) so they are excluded from `getTableNames()` and `listTables()` by default while still being preserved across `compact()`, `exportBinary()`, and `importBinary()`:
 
 ```typescript
 const meta = await db.createTableIfNotExists("users", [
   { name: "id", type: "UUID", primaryKey: true },
   { name: "name", type: "TEXT", notNull: true },
 ]);
+
+// Create a hidden system table:
+await db.createTableIfNotExists("_app_meta", [
+  { name: "key", type: "TEXT", primaryKey: true },
+  { name: "value", type: "TEXT" },
+], { system: true });
 ```
 
 ### Get Table Metadata (`db.getTable`)
@@ -159,13 +168,15 @@ if (await db.hasIndex("users", "email")) {
 
 ### List All Tables (`db.listTables`)
 
-Returns an array of full `TableMeta` objects for all tables currently in the database:
+Returns an array of full `TableMeta` objects for all user tables currently in the database (pass `{ includeSystem: true }` to include `TableFlag.SYSTEM` tables such as `_webdb_fts_*` shadow tables):
 
 ```typescript
 const tables = await db.listTables();
 for (const table of tables) {
   console.log(`Table ${table.name} has ${table.columns.length} columns`);
 }
+
+const allTables = await db.listTables({ includeSystem: true });
 ```
 
 ### Drop a Table (`db.dropTable` & `db.dropTableIfExists`)

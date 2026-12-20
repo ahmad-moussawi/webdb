@@ -19,7 +19,8 @@ WebDB gives you multiple search strategies depending on your performance require
 | **`createSearchIndex(db, ...)`** | Full-featured UI search | Multi-field search bars, instant search with auto-highlighting and snippets | ✅ Yes (edit distance + prefixes) | ⚡⚡ High (vectorized) |
 | **Native Opcode (`.where('col', 'fuzzy', q)`)** | Ultra-fast boolean filter | Filtering large tables (10,000+ rows) directly in C/Wasm bytecode without scoring | ✅ Yes (1–2 edits) | ⚡⚡⚡ Maximum (native C/Wasm) |
 | **Search UDFs (`fuzzy_score`, `search_score`)** | Custom SQL queries | Integrating fuzzy ranking with complex joins, groupings, or custom math | ✅ Yes | ⚡⚡ High (vectorized) |
-| **BM25 Search (`algorithm: 'bm25'`)** | Long-form documents | Blog posts, documentation, articles where term frequency (TF-IDF) matters | ❌ Exact tokens (TF-IDF) | ⚡⚡ High (vectorized) |
+| **BM25 Search (`algorithm: 'bm25'`)** | Long-form documents | Blog posts, documentation, articles where term frequency (TF-IDF) matters | ✅ Optional (`fuzzy`, `prefix`) | ⚡⚡⚡ High (inverted index + cached) |
+| **Persisted FTS (`createFtsIndex` / `persisted: true`)** | Pre-indexed snapshots & offline PWAs | Large or overflow-heavy corpora exported in `.webdb` snapshots and hydrated read-only | ✅ Optional (`fuzzy`, `prefix`) | ⚡⚡⚡ Maximum (lazy SSTable blocks) |
 | **N-Gram Similarity (`ngram_similarity`)** | Substrings & unspaced text | SKUs, serial numbers, partial codes, or CJK text (Chinese, Japanese) | ✅ Yes (n-gram overlap) | ⚡⚡ High (vectorized) |
 | **`searchInMemory(items, ...)`** | Non-database arrays | Client-side dropdowns, command palettes (`Cmd+K`), navigation menus | ✅ Yes | ⚡⚡ High (in-memory) |
 
@@ -96,23 +97,23 @@ function SearchComponent({ query, category }) {
 }
 ```
 
-### Storage Architecture: Zero Storage Overhead (No Shadow Tables)
+### Storage Architecture: Zero-Shadow Default vs. Opt-In Persisted FTS Shadow Tables
 
-A common question when implementing search is whether `SearchIndex` requires auxiliary index tables:
+WebDB supports both zero-overhead querying and opt-in persisted full-text shadow tables depending on which mode you choose:
 
-> **`SearchIndex` does not require or create any separate storage tables or shadow tables.**
+- **Default `SearchIndex` (fuzzy) & in-memory `BM25Index`** create **zero shadow tables** (0 bytes extra disk footprint). Fuzzy mode queries your table directly; BM25 mode caches an in-memory inverted index incrementally synced via `db.subscribe()`.
+- **Opt-in Persisted FTS (`createFtsIndex` or `persisted: true`)** creates **one hidden system shadow table** per index (`_webdb_fts_<name>`, flagged with `TableFlag.SYSTEM` so `db.listTables()` and `db.getTableNames()` hide it by default). It stores sorted front-coded binary term-posting blocks plus an incremental delta log updated atomically inside `db.onBeforeCommit()`, preserved across `exportBinary()`, `importBinary()`, and `compact()`, and hydrated on `readOnly` snapshots with lazy block loading.
 
-Unlike traditional full-text search extensions (such as SQLite's FTS5, which automatically generates 3 to 5 hidden shadow tables like `table_content` and `table_segdir`), WebDB's `SearchIndex` functions as a **virtual query coordinator**:
+| Property | Default `SearchIndex` (Fuzzy) | Cached `BM25Index` (In-Memory) | Persisted `FtsIndex` (System Shadow Table) |
+| :--- | :--- | :--- | :--- |
+| **Storage Footprint** | **0 bytes extra** (queries table directly) | **0 bytes on disk** (inverted map in JS memory) | **1 system table** (`_webdb_fts_<name>`, compact binary blocks) |
+| **Data Sync & Consistency** | Always in sync (direct scan) | Incrementally synced via `db.subscribe()` | **ACID atomic** via `db.onBeforeCommit()` / `onCommit()` |
+| **Write Overhead** | None | In-memory update on commit | Single delta-log row append (auto-compacted at threshold) |
+| **Cold Snapshot Startup** | Instant (no index to load) | Rebuilds on first query | **Lazy** (`META` + `DOCS` + deltas; term blocks loaded on demand) |
+| **Read-Only Snapshots** | ✅ Works | ✅ Works | ✅ Works (zero writes; lazy block reads) |
+| **Reactivity & Filters** | Native `buildQuery()` + `useLiveQuery` | PK-only pre-filter via `options.filter` | PK-only pre-filter + chunked top-K hydration |
 
-| Property | Traditional FTS (e.g. SQLite FTS5) | WebDB `SearchIndex` |
-| :--- | :--- | :--- |
-| **Storage Footprint** | Duplicates all indexed text (2x–3x database size) | **0 bytes extra storage** (queries existing table directly) |
-| **Data Sync & Consistency** | Requires triggers or sync hooks; risk of drift | **Always 100% in sync** with every `INSERT`, `UPDATE`, `DELETE` |
-| **Write Performance** | Writing to the table updates multiple shadow tables | **Zero write overhead** on normal transactions and WAL commits |
-| **Reactivity** | Requires custom triggers or pollers | **Native reactivity** with `useLiveQuery` |
-| **B+Tree Index Synergy** | Struggles to combine text search with normal indexes | **Full compatibility**; pre-filters rows using existing B+Tree indexes |
-
-When you call `searchIndex.search(query)` or `searchIndex.buildQuery(query)`:
+When you call `searchIndex.search(query)` or `searchIndex.buildQuery(query)` in the default fuzzy mode:
 1. It queries your **existing table directly** (`table: 'articles'`).
 2. It dynamically compiles vectorized relevance scoring (`multiFuzzyScore`), hit highlighting (`highlightExpr`), and contextual snippets (`snippetExpr`) into the query's projection and `WHERE` filter.
 3. If your query includes standard filters (e.g. `.where('user_id', '=', currentUserId)` or `.where('published', '=', true)`), WebDB uses your table's existing B+Tree index to prune candidate rows first, executing search scoring only on the matching slice.
@@ -222,7 +223,10 @@ WebDB includes full support for **BM25 (Best Matching 25)**, the industry standa
 - **Use Fuzzy Scoring (`fuzzy_score` / `SearchIndex`)** for short-to-medium text fields where user typos and prefix completions are common (e.g. names, product titles, addresses, tags).
 - **Use BM25 (`BM25Index` / `bm25_score`)** for long-form text (articles, documentation, support tickets, comments) where term frequency matters and rare words should score higher than common stop words.
 
-### 1. In-Memory BM25 Search
+### 1. In-Memory Inverted `BM25Index`
+
+`BM25Index` uses an inverted posting-list map (`Map<term, Map<docIdx, weightedTf>>`) with lazy sorted vocabulary caches for prefix and fuzzy matching, plus incremental CRUD methods (`addDocument`, `updateDocument`, `removeDocument`, `hasDocument`, `clear`):
+
 ```ts
 import { searchInMemory, BM25Index } from '@ahmadmoussawi/webdb/search';
 
@@ -236,16 +240,24 @@ const results = searchInMemory(articles, 'relational engine', {
   bm25: { k1: 1.2, b: 0.75 },
 });
 
-// Or using BM25Index directly:
+// Or using BM25Index directly with incremental maintenance:
 const index = new BM25Index({
   fields: [{ name: 'title', weight: 10 }, { name: 'body', weight: 1 }],
   idField: 'id',
+  fuzzy: true,
+  prefix: true,
 });
 index.addDocuments(articles);
-const hits = index.search('high performance storage');
+index.updateDocument({ id: 1, title: 'Updated title', body: 'Updated body' });
+index.removeDocument(2);
+
+const hits = index.search('high performance storage', { limit: 10, offset: 0 });
 ```
 
-### 2. Table-level BM25 with `SearchIndex`
+### 2. Cached Table-Level BM25 with `SearchIndex`
+
+In non-persisted BM25 mode, `SearchIndex` builds the inverted `BM25Index` once and keeps it incrementally synchronized via `db.subscribe()`. Call `invalidateCache()` to force a rebuild or `destroy()` / `close()` to detach listeners when you're done:
+
 ```ts
 const searchIndex = createSearchIndex(db, {
   table: 'articles',
@@ -254,6 +266,77 @@ const searchIndex = createSearchIndex(db, {
 });
 
 const results = await searchIndex.search('database storage');
+// Subsequent searches reuse the cached inverted index without rescanning the table.
+searchIndex.destroy();
+```
+
+---
+
+## Persisted FTS Inside `.webdb` Snapshots (`FtsIndex`)
+
+For pre-indexed `.webdb` snapshots (such as build-time generated content hydrated offline in a PWA), use `createFtsIndex` / `openFtsIndex` — or pass `persisted: true` to `createSearchIndex`.
+
+Each persisted index stores its metadata, document directory, front-coded vocabulary, sorted binary term-posting blocks, and incremental delta log in a single hidden system shadow table (`_webdb_fts_<name>`, flagged with `TableFlag.SYSTEM`). Because it uses regular WebDB pages, it is automatically preserved across `exportBinary()`, `importBinary()`, and `compact()` without changing the `.webdb` binary format.
+
+### Creating, Exporting & Opening Read-Only
+
+```ts
+import {
+  createFtsIndex,
+  openFtsIndex,
+  listFtsIndexes,
+  dropFtsIndex,
+} from '@ahmadmoussawi/webdb/search';
+
+// Build-time / writable DB
+const fts = await createFtsIndex(db, {
+  name: 'articles_fts',
+  table: 'articles',
+  fields: [
+    { name: 'title', weight: 10, highlight: true },
+    { name: 'body', weight: 1, snippet: true },
+  ],
+  fuzzy: true,
+  prefix: true,
+  autoOptimizeThreshold: 256, // compact delta log atomically inside tx
+});
+
+const snapshot = await db.exportBinary();
+
+// Client-side read-only snapshot (zero writes, lazy block loading)
+const roFts = await openFtsIndex(roDb, 'articles_fts');
+const res = await roFts.search('relational database', { limit: 10 });
+```
+
+### Maintenance & Introspection
+
+```ts
+const all = await listFtsIndexes(db);
+const info = await fts.stats(); // { totalDocuments, averageDocumentLength, totalTerms, blockCount, deltaCount, cachedBlocks }
+
+await fts.optimize(); // merge delta log into compact term blocks without rescanning source table
+await fts.rebuild();  // rebuild index completely from source table
+fts.close();          // detach hooks and clear in-memory caches (keeps persisted data)
+await fts.drop();     // drop backing shadow table and detach hooks (or dropFtsIndex(db, 'articles_fts'))
+```
+
+### Using Persisted FTS via `SearchIndex`
+
+Setting `persisted: true` (or `{ name, autoSync, autoOptimizeThreshold, blockTargetBytes }`) on `createSearchIndex` automatically opens an existing shadow table on read-only snapshots or creates one on writable databases, and defaults `algorithm` to `'bm25'`:
+
+```ts
+const searchIndex = createSearchIndex(db, {
+  table: 'articles',
+  fields: [
+    { name: 'title', weight: 10, highlight: true },
+    { name: 'body', weight: 1, snippet: true },
+  ],
+  persisted: true,
+});
+
+const results = await searchIndex.search('database storage');
+const backingFts = await searchIndex.getFtsIndex();
+searchIndex.destroy();
 ```
 
 ---
