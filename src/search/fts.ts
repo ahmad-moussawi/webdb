@@ -48,15 +48,19 @@ import {
   bm25MaxEditDistance,
   collectFuzzyTerms,
   collectPrefixTerms,
+  deduplicateQueryTerms,
   encodeDocIdKey,
+  hasQueryMatchOption,
   highlight,
   normalizeFieldConfigs,
   normalizeIdValue,
   resolveAnalyzer,
+  resolveRequiredTermCount,
   snippet,
   type AnalyzerConfig,
-  type AnalyzerHooks,
   type AnalyzerOption,
+  type QueryCombineMode,
+  type QueryMatchOptions,
   type ResolvedAnalyzer,
   type SearchFieldConfig,
   type SearchHit,
@@ -73,7 +77,7 @@ const MAX_TABLE_NAME_LEN = 64;
 const MAX_MULTI_POINT_UNROLL = 64;
 const MAX_MULTI_POINT_BYTES = 2048;
 
-export interface FtsIndexConfig<T = Record<string, unknown>> {
+export interface FtsIndexConfig<T = Record<string, unknown>> extends QueryMatchOptions {
   name: string;
   table: string;
   fields: (string | SearchFieldConfig)[];
@@ -96,7 +100,7 @@ export interface FtsIndexConfig<T = Record<string, unknown>> {
   ifNotExists?: boolean;
 }
 
-export interface FtsOpenOptions {
+export interface FtsOpenOptions extends QueryMatchOptions {
   autoSync?: boolean;
   autoOptimizeThreshold?: number;
   blockTargetBytes?: number;
@@ -110,7 +114,7 @@ export interface FtsOpenOptions {
   snippetEllipsis?: string;
 }
 
-export interface FtsSearchOptions {
+export interface FtsSearchOptions extends QueryMatchOptions {
   limit?: number;
   offset?: number;
   threshold?: number;
@@ -120,7 +124,7 @@ export interface FtsSearchOptions {
   filter?: (qb: QueryBuilder) => QueryBuilder;
 }
 
-export interface FtsIndexInfo {
+export interface FtsIndexInfo extends QueryMatchOptions {
   name: string;
   table: string;
   shadowTable: string;
@@ -508,9 +512,14 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
   readonly locale: string;
   readonly fuzzy: boolean;
   readonly prefix?: boolean;
+  readonly matchAll?: boolean;
+  readonly combineWith?: QueryCombineMode;
+  readonly minShouldMatch?: number | string;
 
   private idColType?: DataType;
   private readonly analyzer: ResolvedAnalyzer;
+  private persistedMatchConfig: QueryMatchOptions;
+  private readonly matchDefaults: QueryMatchOptions;
   private readonly highlightTag?: string;
   private readonly highlightClass?: string;
   private readonly snippetLength: number;
@@ -573,6 +582,23 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
     this.b = meta.config.b;
     this.fuzzy = meta.config.fuzzy;
     this.prefix = meta.config.prefix;
+
+    this.persistedMatchConfig = {
+      matchAll: meta.config.matchAll,
+      combineWith: meta.config.combineWith,
+      minShouldMatch: meta.config.minShouldMatch,
+    };
+    const matchSource: QueryMatchOptions = hasQueryMatchOption(options)
+      ? options!
+      : meta.config;
+    this.matchAll = matchSource.matchAll;
+    this.combineWith = matchSource.combineWith;
+    this.minShouldMatch = matchSource.minShouldMatch;
+    this.matchDefaults = {
+      matchAll: this.matchAll,
+      combineWith: this.combineWith,
+      minShouldMatch: this.minShouldMatch,
+    };
 
     const mergedAnalyzer: AnalyzerOption | SerializedAnalyzerConfig | undefined =
       options?.analyzer ?? meta.config.analyzer;
@@ -1062,6 +1088,11 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       // Atomically swap loaded state
       this.stateGen += 1;
       this.meta = meta;
+      this.persistedMatchConfig = {
+        matchAll: meta.config.matchAll,
+        combineWith: meta.config.combineWith,
+        minShouldMatch: meta.config.minShouldMatch,
+      };
       this.baseDocs = baseDocs;
       this.basePkToId = basePkToId;
       this.baseTotalDocs = meta.totalDocs;
@@ -1304,6 +1335,9 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       locale: this.locale,
       fuzzy: this.fuzzy,
       prefix: this.prefix,
+      matchAll: this.persistedMatchConfig.matchAll,
+      combineWith: this.persistedMatchConfig.combineWith,
+      minShouldMatch: this.persistedMatchConfig.minShouldMatch,
       analyzer: this.analyzer.serialized,
     };
 
@@ -1387,6 +1421,15 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       };
     }
 
+    const uniqueTerms = deduplicateQueryTerms(queryTokens);
+    const requiredMatches = resolveRequiredTermCount(
+      uniqueTerms.length,
+      options,
+      this.matchDefaults,
+      'OR'
+    );
+    const isAnd = requiredMatches === uniqueTerms.length;
+
     for (let attempt = 0; attempt < 3; attempt++) {
       await this._checkSchemaFreshness();
       await this._ensureLoaded(this.db);
@@ -1419,6 +1462,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       const requiredBlockIds = new Set<number>();
       const tokenPlans: Array<{
         qt: string;
+        count: number;
         exactBlockId: number;
         prefixTerms: string[];
         fuzzyTerms: string[];
@@ -1426,9 +1470,18 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
         termBlockMap: Map<string, number>;
       }> = [];
 
-      for (let qi = 0; qi < queryTokens.length; qi++) {
-        const qt = queryTokens[qi];
+      for (let qi = 0; qi < uniqueTerms.length; qi++) {
+        const { term: qt, count } = uniqueTerms[qi];
         const exactBlockId = findBlockIdForTerm(blockDir, qt);
+        if (isAnd && !usePrefix && !useFuzzy && exactBlockId === -1 && !this.deltaPostings.has(qt)) {
+          // Exact-only AND short-circuit: missing term eliminates all docs before loading any blocks
+          return {
+            hits: [],
+            total: 0,
+            query: queryString,
+            durationMs: performance.now() - start,
+          };
+        }
         if (exactBlockId !== -1) requiredBlockIds.add(exactBlockId);
 
         const prefixTerms: string[] = [];
@@ -1483,6 +1536,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
 
         tokenPlans.push({
           qt,
+          count,
           exactBlockId,
           prefixTerms,
           fuzzyTerms,
@@ -1500,6 +1554,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       const b = this.b;
       const normAvgdl = avgdl || 1;
       const docScores = new Map<number, number>();
+      const docMatchCounts = !isAnd && requiredMatches > 1 ? new Map<number, number>() : null;
 
       const getDocLength = (docId: number): number => {
         const baseDoc = this.baseDocs.get(docId);
@@ -1519,6 +1574,8 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       for (let qi = 0; qi < tokenPlans.length; qi++) {
         const plan = tokenPlans[qi];
         const qt = plan.qt;
+        const count = plan.count;
+        const restrictTo = isAnd && qi > 0 ? docScores : null;
         const docTf = new Map<number, number>();
         let exactDf = 0;
 
@@ -1530,6 +1587,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
               const [docId, wtf] = basePostings[i];
               if (this.tombstonedBaseIds.has(docId)) continue;
               exactDf++;
+              if (restrictTo && !restrictTo.has(docId)) continue;
               docTf.set(docId, (docTf.get(docId) ?? 0) + wtf);
             }
           }
@@ -1539,6 +1597,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
         if (exactDelta) {
           for (const [docId, wtf] of exactDelta) {
             exactDf++;
+            if (restrictTo && !restrictTo.has(docId)) continue;
             docTf.set(docId, (docTf.get(docId) ?? 0) + wtf);
           }
         }
@@ -1552,6 +1611,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
               for (let i = 0; i < postings.length; i++) {
                 const [docId, wtf] = postings[i];
                 if (this.tombstonedBaseIds.has(docId)) continue;
+                if (restrictTo && !restrictTo.has(docId)) continue;
                 docTf.set(docId, (docTf.get(docId) ?? 0) + wtf * 0.7);
               }
             }
@@ -1560,6 +1620,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
             const dPostings = this.deltaPostings.get(plan.prefixTerms[pi]);
             if (!dPostings) continue;
             for (const [docId, wtf] of dPostings) {
+              if (restrictTo && !restrictTo.has(docId)) continue;
               docTf.set(docId, (docTf.get(docId) ?? 0) + wtf * 0.7);
             }
           }
@@ -1576,6 +1637,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
                 for (let i = 0; i < postings.length; i++) {
                   const [docId, wtf] = postings[i];
                   if (this.tombstonedBaseIds.has(docId)) continue;
+                  if (restrictTo && !restrictTo.has(docId)) continue;
                   docTf.set(docId, (docTf.get(docId) ?? 0) + wtf * 0.5);
                 }
               }
@@ -1583,27 +1645,68 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
             const dPostings = this.deltaPostings.get(ft);
             if (dPostings) {
               for (const [docId, wtf] of dPostings) {
+                if (restrictTo && !restrictTo.has(docId)) continue;
                 docTf.set(docId, (docTf.get(docId) ?? 0) + wtf * 0.5);
               }
             }
           }
         }
 
-        if (docTf.size === 0) continue;
+        if (docTf.size === 0) {
+          if (isAnd) {
+            docScores.clear();
+            break;
+          }
+          continue;
+        }
         const idfVal = Math.log(1 + Math.max(0, totalDocs - exactDf + 0.5) / (exactDf + 0.5));
 
-        for (const [docId, tf] of docTf) {
-          if (tf <= 0) continue;
-          const docLen = getDocLength(docId);
-          const denom = tf + k1 * (1 - b + b * (docLen / normAvgdl));
-          const contrib = idfVal * ((tf * (k1 + 1)) / denom);
-          docScores.set(docId, (docScores.get(docId) ?? 0) + contrib);
+        if (isAnd) {
+          if (qi === 0) {
+            for (const [docId, tf] of docTf) {
+              if (tf <= 0) continue;
+              const docLen = getDocLength(docId);
+              const denom = tf + k1 * (1 - b + b * (docLen / normAvgdl));
+              const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+              docScores.set(docId, contrib * count);
+            }
+          } else {
+            for (const [docId, prevScore] of docScores) {
+              const tf = docTf.get(docId);
+              if (!tf || tf <= 0) {
+                docScores.delete(docId);
+                continue;
+              }
+              const docLen = getDocLength(docId);
+              const denom = tf + k1 * (1 - b + b * (docLen / normAvgdl));
+              const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+              docScores.set(docId, prevScore + contrib * count);
+            }
+          }
+          if (docScores.size === 0) {
+            break;
+          }
+        } else {
+          const remainingAfter = tokenPlans.length - 1 - qi;
+          for (const [docId, tf] of docTf) {
+            if (tf <= 0) continue;
+            if (docMatchCounts) {
+              const prevCount = docMatchCounts.get(docId) ?? 0;
+              if (prevCount + 1 + remainingAfter < requiredMatches) continue;
+              docMatchCounts.set(docId, prevCount + 1);
+            }
+            const docLen = getDocLength(docId);
+            const denom = tf + k1 * (1 - b + b * (docLen / normAvgdl));
+            const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+            docScores.set(docId, (docScores.get(docId) ?? 0) + contrib * count);
+          }
         }
       }
 
       let candidates: Array<{ docId: number; pk: DbValue; pkKey: string; score: number }> = [];
       for (const [docId, score] of docScores) {
         if (score <= threshold) continue;
+        if (docMatchCounts && (docMatchCounts.get(docId) ?? 0) < requiredMatches) continue;
         const pkInfo = getDocPk(docId);
         if (!pkInfo) continue;
         candidates.push({ docId, pk: pkInfo.pk, pkKey: pkInfo.pkKey, score });
@@ -1783,6 +1886,9 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
           locale: this.locale,
           fuzzy: this.fuzzy,
           prefix: this.prefix,
+          matchAll: this.persistedMatchConfig.matchAll,
+          combineWith: this.persistedMatchConfig.combineWith,
+          minShouldMatch: this.persistedMatchConfig.minShouldMatch,
           analyzer: this.analyzer.serialized,
         };
         builtSchemaVersion = tx.getSyncState().schemaVersion;
@@ -1903,6 +2009,9 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
         analyzer: config.analyzer,
         normalize: config.normalize,
         tokenize: config.tokenize,
+        matchAll: config.matchAll,
+        combineWith: config.combineWith,
+        minShouldMatch: config.minShouldMatch,
         highlightTag: config.highlightTag,
         highlightClass: config.highlightClass,
         snippetLength: config.snippetLength,
@@ -1942,6 +2051,9 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
     locale: analyzer.locale,
     fuzzy: config.fuzzy ?? false,
     prefix: config.prefix,
+    matchAll: config.matchAll,
+    combineWith: config.combineWith,
+    minShouldMatch: config.minShouldMatch,
     analyzer: analyzer.serialized,
   };
   const blockTargetBytes = config.blockTargetBytes ?? DEFAULT_BLOCK_TARGET_BYTES;
@@ -2003,6 +2115,9 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
     analyzer: config.analyzer,
     normalize: config.normalize,
     tokenize: config.tokenize,
+    matchAll: config.matchAll,
+    combineWith: config.combineWith,
+    minShouldMatch: config.minShouldMatch,
     highlightTag: config.highlightTag,
     highlightClass: config.highlightClass,
     snippetLength: config.snippetLength,
@@ -2098,6 +2213,9 @@ export async function listFtsIndexes(db: WebDB): Promise<FtsIndexInfo[]> {
         locale: meta.config.locale,
         fuzzy: meta.config.fuzzy,
         prefix: meta.config.prefix,
+        matchAll: meta.config.matchAll,
+        combineWith: meta.config.combineWith,
+        minShouldMatch: meta.config.minShouldMatch,
         analyzer: meta.config.analyzer,
       });
     } catch {

@@ -12,14 +12,18 @@ import {
   bm25MaxEditDistance,
   collectFuzzyTerms,
   collectPrefixTerms,
+  deduplicateQueryTerms,
   encodeDocIdKey,
   highlight,
   normalizeFieldConfigs,
   resolveAnalyzer,
+  resolveRequiredTermCount,
   snippet,
   withinEdits,
   type AnalyzerHooks,
   type AnalyzerOption,
+  type QueryCombineMode,
+  type QueryMatchOptions,
   type ResolvedAnalyzer,
   type SearchFieldConfig,
   type SearchHit,
@@ -34,7 +38,7 @@ export interface MultiScoreField {
   weight?: number;
 }
 
-export interface BM25ConfigPayload {
+export interface BM25ConfigPayload extends QueryMatchOptions {
   k1?: number;
   b?: number;
   avgdl?: number;
@@ -65,6 +69,14 @@ export function bm25Score(
     docFreqs: config?.docFreqs,
     fuzzy: config?.fuzzy,
   };
+  if (config?.matchAll !== undefined) cfgPayload.matchAll = config.matchAll;
+  if (config?.combineWith !== undefined) cfgPayload.combineWith = config.combineWith;
+  if (config?.minShouldMatch !== undefined) {
+    cfgPayload.minShouldMatch =
+      typeof config.minShouldMatch === 'number' && !Number.isFinite(config.minShouldMatch)
+        ? 1
+        : config.minShouldMatch;
+  }
   if (config?.locale) cfgPayload.locale = config.locale;
   if (config?.analyzerId) cfgPayload.analyzerId = config.analyzerId;
   else if (config?.analyzer) {
@@ -127,6 +139,10 @@ export function computeBM25ScoreRow(
     docLen += tokens.length * w;
   }
 
+  const matchConfig: QueryMatchOptions =
+    (config as any).minShouldMatch === null
+      ? { ...config, minShouldMatch: 1 }
+      : config;
   return computeBM25TokensScore(
     queryTokens,
     fieldTokens,
@@ -143,7 +159,8 @@ export function computeBM25ScoreRow(
           ? rawDf
           : 1;
       return Math.log(1 + Math.max(0, totalDocs - df + 0.5) / (df + 0.5));
-    }
+    },
+    matchConfig
   );
 }
 
@@ -156,10 +173,22 @@ function computeBM25TokensScore(
   k1: number,
   b: number,
   fuzzy: boolean,
-  getIdf: (qt: string) => number
+  getIdf: (qt: string) => number,
+  matchOptions?: QueryMatchOptions
 ): number {
+  const uniqueTerms = deduplicateQueryTerms(queryTokens);
+  const requiredMatches = resolveRequiredTermCount(
+    uniqueTerms.length,
+    matchOptions,
+    undefined,
+    'OR'
+  );
+  const isAnd = requiredMatches === uniqueTerms.length;
+
   let totalScore = 0;
-  for (const qt of queryTokens) {
+  let matchedCount = 0;
+  for (let ti = 0; ti < uniqueTerms.length; ti++) {
+    const { term: qt, count } = uniqueTerms[ti];
     let tf = 0;
     for (let i = 0; i < fieldTokens.length; i++) {
       const w = weights[i] ?? 1;
@@ -181,17 +210,20 @@ function computeBM25TokensScore(
       const idfVal = getIdf(qt);
       const num = tf * (k1 + 1);
       const denom = tf + k1 * (1 - b + b * (docLen / avgdl));
-      totalScore += idfVal * (num / denom);
+      totalScore += idfVal * (num / denom) * count;
+      matchedCount += 1;
+    } else if (isAnd) {
+      return 0;
     }
   }
-  return totalScore;
+  return matchedCount >= requiredMatches ? totalScore : 0;
 }
 
 // ============================================================================
 // Inverted-Index BM25Index
 // ============================================================================
 
-export interface BM25IndexConfig<T = Record<string, unknown>> {
+export interface BM25IndexConfig<T = Record<string, unknown>> extends QueryMatchOptions {
   fields: (string | SearchFieldConfig)[];
   idField?: string;
   k1?: number; // default: 1.2
@@ -208,7 +240,7 @@ export interface BM25IndexConfig<T = Record<string, unknown>> {
   snippetEllipsis?: string;
 }
 
-export interface BM25SearchOptions {
+export interface BM25SearchOptions extends QueryMatchOptions {
   limit?: number;
   offset?: number;
   threshold?: number;
@@ -239,12 +271,16 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
   readonly locale: string;
   readonly fuzzy: boolean;
   readonly prefix?: boolean;
+  readonly matchAll?: boolean;
+  readonly combineWith?: QueryCombineMode;
+  readonly minShouldMatch?: number | string;
   readonly highlightTag?: string;
   readonly highlightClass?: string;
   readonly snippetLength: number;
   readonly snippetEllipsis?: string;
 
   private readonly analyzer: ResolvedAnalyzer;
+  private readonly matchDefaults: QueryMatchOptions;
   private fieldWeights: number[];
   private docs: Array<BM25DocEntry<T> | null> = [];
   private freeDocSlots: number[] = [];
@@ -271,6 +307,14 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
     this.locale = this.analyzer.locale;
     this.fuzzy = config.fuzzy ?? false;
     this.prefix = config.prefix;
+    this.matchAll = config.matchAll;
+    this.combineWith = config.combineWith;
+    this.minShouldMatch = config.minShouldMatch;
+    this.matchDefaults = {
+      matchAll: this.matchAll,
+      combineWith: this.combineWith,
+      minShouldMatch: this.minShouldMatch,
+    };
     this.highlightTag = config.highlightTag;
     this.highlightClass = config.highlightClass;
     this.snippetLength = config.snippetLength ?? 140;
@@ -439,9 +483,18 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
     return Math.log(1 + Math.max(0, N - n + 0.5) / (n + 0.5));
   }
 
-  score(docIdx: number, queryTerms: string[]): number {
+  score(docIdx: number, queryTerms: string[], options?: QueryMatchOptions): number {
     const d = this.docs[docIdx];
     if (!d || queryTerms.length === 0) return 0;
+
+    const uniqueTerms = deduplicateQueryTerms(queryTerms);
+    const requiredMatches = resolveRequiredTermCount(
+      uniqueTerms.length,
+      options,
+      this.matchDefaults,
+      'OR'
+    );
+    const isAnd = requiredMatches === uniqueTerms.length;
 
     const avgdl = this.avgdl || 1;
     const k1 = this.k1;
@@ -450,8 +503,10 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
     const usePrefix = this.prefix ?? this.fuzzy;
     const useFuzzy = this.fuzzy;
     let totalScore = 0;
+    let matchedCount = 0;
 
-    for (const qt of queryTerms) {
+    for (let ti = 0; ti < uniqueTerms.length; ti++) {
+      const { term: qt, count } = uniqueTerms[ti];
       let tf = d.termTfs.get(qt) ?? 0;
       if (usePrefix || useFuzzy) {
         const maxDist = useFuzzy ? bm25MaxEditDistance(qt) : 0;
@@ -466,11 +521,14 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
       }
       if (tf > 0) {
         const idfVal = this.idf(qt);
-        totalScore += idfVal * ((tf * (k1 + 1)) / (tf + dlNorm));
+        totalScore += idfVal * ((tf * (k1 + 1)) / (tf + dlNorm)) * count;
+        matchedCount += 1;
+      } else if (isAnd) {
+        return 0;
       }
     }
 
-    return totalScore;
+    return matchedCount >= requiredMatches ? totalScore : 0;
   }
 
   search(queryString: string, options?: BM25SearchOptions): SearchResult<T> {
@@ -495,6 +553,15 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
       };
     }
 
+    const uniqueTerms = deduplicateQueryTerms(queryTokens);
+    const requiredMatches = resolveRequiredTermCount(
+      uniqueTerms.length,
+      options,
+      this.matchDefaults,
+      'OR'
+    );
+    const isAnd = requiredMatches === uniqueTerms.length;
+
     const useFuzzy = options?.fuzzy ?? this.fuzzy;
     const usePrefix = options?.prefix ?? this.prefix ?? useFuzzy;
     const threshold = options?.threshold ?? 0;
@@ -503,63 +570,41 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
     const k1 = this.k1;
     const b = this.b;
 
-    if (usePrefix || useFuzzy) {
-      this.ensureVocab();
-    }
-
     const docScores = new Map<number, number>();
+    let docMatchCounts: Map<number, number> | null = null;
 
-    for (let qi = 0; qi < queryTokens.length; qi++) {
-      const qt = queryTokens[qi];
-      const idfVal = this.idf(qt);
-      const docTf = new Map<number, number>();
-      const matchedTerms =
-        useFuzzy ? new Set<string>([qt]) : null;
+    if (isAnd && !usePrefix && !useFuzzy) {
+      // Exact-only AND fast path: intersect rarest postings list first
+      const termEntries: Array<{
+        term: string;
+        count: number;
+        idf: number;
+        postings: Map<number, number>;
+      }> = [];
 
-      // 1. Exact postings
-      const exactPostings = this.postings.get(qt);
-      if (exactPostings) {
-        for (const [docIdx, wtf] of exactPostings) {
-          docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf);
+      for (let i = 0; i < uniqueTerms.length; i++) {
+        const { term, count } = uniqueTerms[i];
+        const termPostings = this.postings.get(term);
+        if (!termPostings || termPostings.size === 0) {
+          return {
+            hits: [],
+            total: 0,
+            query: queryString,
+            durationMs: performance.now() - start,
+          };
         }
+        termEntries.push({
+          term,
+          count,
+          idf: this.idf(term),
+          postings: termPostings,
+        });
       }
 
-      // 2. Prefix postings
-      if (usePrefix) {
-        const prefixTerms = collectPrefixTerms(this.sortedTerms, qt, true);
-        for (let pi = 0; pi < prefixTerms.length; pi++) {
-          const pTerm = prefixTerms[pi];
-          if (matchedTerms) matchedTerms.add(pTerm);
-          const pPostings = this.postings.get(pTerm);
-          if (!pPostings) continue;
-          for (const [docIdx, wtf] of pPostings) {
-            docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf * 0.7);
-          }
-        }
-      }
+      termEntries.sort((a, b) => a.postings.size - b.postings.size);
 
-      // 3. Fuzzy postings
-      if (useFuzzy) {
-        const maxDist = bm25MaxEditDistance(qt);
-        if (maxDist > 0) {
-          const fuzzyTerms = collectFuzzyTerms(
-            this.termsByLen,
-            qt,
-            maxDist,
-            matchedTerms!
-          );
-          for (let fi = 0; fi < fuzzyTerms.length; fi++) {
-            const fPostings = this.postings.get(fuzzyTerms[fi]);
-            if (!fPostings) continue;
-            for (const [docIdx, wtf] of fPostings) {
-              docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf * 0.5);
-            }
-          }
-        }
-      }
-
-      // 4. Accumulate BM25 scores for matching docs
-      for (const [docIdx, tf] of docTf) {
+      const first = termEntries[0];
+      for (const [docIdx, tf] of first.postings) {
         if (tf <= 0) continue;
         const d = this.docs[docIdx];
         if (!d) continue;
@@ -567,14 +612,147 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
           if (d.idKey === null || !allowedIdKeys.has(d.idKey)) continue;
         }
         const denom = tf + k1 * (1 - b + b * (d.length / avgdl));
-        const contrib = idfVal * ((tf * (k1 + 1)) / denom);
-        docScores.set(docIdx, (docScores.get(docIdx) ?? 0) + contrib);
+        docScores.set(docIdx, first.idf * ((tf * (k1 + 1)) / denom) * first.count);
+      }
+
+      for (let i = 1; i < termEntries.length && docScores.size > 0; i++) {
+        const entry = termEntries[i];
+        const entryPostings = entry.postings;
+        for (const [docIdx, prevScore] of docScores) {
+          const tf = entryPostings.get(docIdx);
+          if (!tf || tf <= 0) {
+            docScores.delete(docIdx);
+            continue;
+          }
+          const d = this.docs[docIdx]!;
+          const denom = tf + k1 * (1 - b + b * (d.length / avgdl));
+          const contrib = entry.idf * ((tf * (k1 + 1)) / denom);
+          docScores.set(docIdx, prevScore + contrib * entry.count);
+        }
+      }
+    } else {
+      if (usePrefix || useFuzzy) {
+        this.ensureVocab();
+      }
+
+      if (!isAnd && requiredMatches > 1) {
+        docMatchCounts = new Map<number, number>();
+      }
+
+      for (let qi = 0; qi < uniqueTerms.length; qi++) {
+        const { term: qt, count } = uniqueTerms[qi];
+        const idfVal = this.idf(qt);
+        const restrictTo = isAnd && qi > 0 ? docScores : null;
+        const docTf = new Map<number, number>();
+        const matchedTerms =
+          useFuzzy ? new Set<string>([qt]) : null;
+
+        // 1. Exact postings
+        const exactPostings = this.postings.get(qt);
+        if (exactPostings) {
+          for (const [docIdx, wtf] of exactPostings) {
+            if (restrictTo && !restrictTo.has(docIdx)) continue;
+            docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf);
+          }
+        }
+
+        // 2. Prefix postings
+        if (usePrefix) {
+          const prefixTerms = collectPrefixTerms(this.sortedTerms, qt, true);
+          for (let pi = 0; pi < prefixTerms.length; pi++) {
+            const pTerm = prefixTerms[pi];
+            if (matchedTerms) matchedTerms.add(pTerm);
+            const pPostings = this.postings.get(pTerm);
+            if (!pPostings) continue;
+            for (const [docIdx, wtf] of pPostings) {
+              if (restrictTo && !restrictTo.has(docIdx)) continue;
+              docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf * 0.7);
+            }
+          }
+        }
+
+        // 3. Fuzzy postings
+        if (useFuzzy) {
+          const maxDist = bm25MaxEditDistance(qt);
+          if (maxDist > 0) {
+            const fuzzyTerms = collectFuzzyTerms(
+              this.termsByLen,
+              qt,
+              maxDist,
+              matchedTerms!
+            );
+            for (let fi = 0; fi < fuzzyTerms.length; fi++) {
+              const fPostings = this.postings.get(fuzzyTerms[fi]);
+              if (!fPostings) continue;
+              for (const [docIdx, wtf] of fPostings) {
+                if (restrictTo && !restrictTo.has(docIdx)) continue;
+                docTf.set(docIdx, (docTf.get(docIdx) ?? 0) + wtf * 0.5);
+              }
+            }
+          }
+        }
+
+        // 4. Accumulate BM25 scores for matching docs
+        if (isAnd) {
+          if (docTf.size === 0) {
+            docScores.clear();
+            break;
+          }
+          if (qi === 0) {
+            for (const [docIdx, tf] of docTf) {
+              if (tf <= 0) continue;
+              const d = this.docs[docIdx];
+              if (!d) continue;
+              if (allowedIdKeys !== undefined) {
+                if (d.idKey === null || !allowedIdKeys.has(d.idKey)) continue;
+              }
+              const denom = tf + k1 * (1 - b + b * (d.length / avgdl));
+              const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+              docScores.set(docIdx, contrib * count);
+            }
+          } else {
+            for (const [docIdx, prevScore] of docScores) {
+              const tf = docTf.get(docIdx);
+              if (!tf || tf <= 0) {
+                docScores.delete(docIdx);
+                continue;
+              }
+              const d = this.docs[docIdx]!;
+              const denom = tf + k1 * (1 - b + b * (d.length / avgdl));
+              const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+              docScores.set(docIdx, prevScore + contrib * count);
+            }
+          }
+          if (docScores.size === 0) {
+            break;
+          }
+        } else {
+          const remainingAfter = uniqueTerms.length - 1 - qi;
+          for (const [docIdx, tf] of docTf) {
+            if (tf <= 0) continue;
+            if (docMatchCounts) {
+              const prevCount = docMatchCounts.get(docIdx) ?? 0;
+              if (prevCount + 1 + remainingAfter < requiredMatches) continue;
+            }
+            const d = this.docs[docIdx];
+            if (!d) continue;
+            if (allowedIdKeys !== undefined) {
+              if (d.idKey === null || !allowedIdKeys.has(d.idKey)) continue;
+            }
+            const denom = tf + k1 * (1 - b + b * (d.length / avgdl));
+            const contrib = idfVal * ((tf * (k1 + 1)) / denom);
+            docScores.set(docIdx, (docScores.get(docIdx) ?? 0) + contrib * count);
+            if (docMatchCounts) {
+              docMatchCounts.set(docIdx, (docMatchCounts.get(docIdx) ?? 0) + 1);
+            }
+          }
+        }
       }
     }
 
     const candidates: Array<{ docIdx: number; score: number }> = [];
     for (const [docIdx, s] of docScores) {
-      if (s > threshold) {
+      if (s > threshold && (!docMatchCounts || (docMatchCounts.get(docIdx) ?? 0) >= requiredMatches)) {
         candidates.push({ docIdx, score: s });
       }
     }

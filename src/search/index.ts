@@ -21,6 +21,7 @@ export {
   ENGLISH_STOP_WORDS,
   createAnalyzer,
   resolveAnalyzer,
+  resolveRequiredTermCount,
   tokenize,
   ngrams,
   wordNgrams,
@@ -44,6 +45,8 @@ export {
   type AnalyzerHooks,
   type SerializedAnalyzerConfig,
   type ResolvedAnalyzer,
+  type QueryCombineMode,
+  type QueryMatchOptions,
   type MatchKind,
   type MatchOptions,
   type HighlightOptions,
@@ -82,6 +85,7 @@ export {
 import {
   encodeDocIdKey,
   hasCustomAnalyzerOptions,
+  hasQueryMatchOption,
   highlight,
   normalizeFieldConfigs,
   normalizeIdValue,
@@ -94,6 +98,8 @@ import {
   type AnalyzerConfig,
   type AnalyzerHooks,
   type AnalyzerOption,
+  type QueryCombineMode,
+  type QueryMatchOptions,
   type ResolvedAnalyzer,
   type ScoreOptions,
   type SearchFieldConfig,
@@ -251,7 +257,20 @@ export function registerFuzzySearch(db: WebDB): void {
       const weights = Array.isArray(config.weights) ? config.weights : [];
       const fuzzy = config.fuzzy === undefined ? true : Number(config.fuzzy) === 1;
       const prefix = config.prefix === undefined ? true : Number(config.prefix) === 1;
-      const matchAll = config.matchAll === undefined ? true : Number(config.matchAll) === 1;
+      const matchAll =
+        config.matchAll === undefined
+          ? undefined
+          : typeof config.matchAll === 'boolean'
+            ? config.matchAll
+            : Number(config.matchAll) === 1;
+      const combineWith =
+        typeof config.combineWith === 'string' ? (config.combineWith as QueryCombineMode) : undefined;
+      const minShouldMatch =
+        config.minShouldMatch === null
+          ? 1
+          : typeof config.minShouldMatch === 'number' || typeof config.minShouldMatch === 'string'
+            ? config.minShouldMatch
+            : undefined;
       const analyzerHooks = lookupDbAnalyzerHooks(db, config.analyzerId ?? config.analyzer);
 
       return scoreRow(fieldValues, weights, q, {
@@ -260,6 +279,8 @@ export function registerFuzzySearch(db: WebDB): void {
         fuzzy,
         prefix,
         matchAll,
+        combineWith,
+        minShouldMatch,
       });
     }
   );
@@ -430,6 +451,8 @@ export function multiFuzzyScore(
     fuzzy?: boolean;
     prefix?: boolean;
     matchAll?: boolean;
+    combineWith?: QueryCombineMode;
+    minShouldMatch?: number | string;
     locale?: string;
     analyzer?: AnalyzerOption;
     analyzerId?: string;
@@ -442,8 +465,19 @@ export function multiFuzzyScore(
     weights: normFields.map((f) => f.weight),
     fuzzy: options?.fuzzy !== false ? 1 : 0,
     prefix: options?.prefix !== false ? 1 : 0,
-    matchAll: options?.matchAll !== false ? 1 : 0,
   };
+  if (options?.combineWith !== undefined) config.combineWith = options.combineWith;
+  if (options?.minShouldMatch !== undefined) {
+    config.minShouldMatch =
+      typeof options.minShouldMatch === 'number' && !Number.isFinite(options.minShouldMatch)
+        ? 1
+        : options.minShouldMatch;
+  }
+  if (options?.matchAll !== undefined) {
+    config.matchAll = options.matchAll ? 1 : 0;
+  } else if (options?.combineWith === undefined && options?.minShouldMatch === undefined) {
+    config.matchAll = 1;
+  }
   if (options?.locale) config.locale = options.locale;
   if (options?.analyzerId) config.analyzerId = options.analyzerId;
   else if (options?.analyzer) {
@@ -544,7 +578,7 @@ export function ngramSimilarityExpr(
 // 2. High-Level SearchIndex Abstraction
 // ============================================================================
 
-export interface SearchIndexConfig<T = Record<string, unknown>> {
+export interface SearchIndexConfig<T = Record<string, unknown>> extends QueryMatchOptions {
   db: WebDB;
   table: string;
   fields: (string | SearchFieldConfig)[];
@@ -564,7 +598,6 @@ export interface SearchIndexConfig<T = Record<string, unknown>> {
       };
   fuzzy?: boolean;
   prefix?: boolean;
-  matchAll?: boolean;
   threshold?: number;
   highlightTag?: string;
   highlightClass?: string;
@@ -576,14 +609,13 @@ export interface SearchIndexConfig<T = Record<string, unknown>> {
   tokenize?: TextTokenizer;
 }
 
-export interface SearchQueryOptions {
+export interface SearchQueryOptions extends QueryMatchOptions {
   limit?: number;
   offset?: number;
   threshold?: number;
   algorithm?: 'fuzzy' | 'bm25';
   fuzzy?: boolean;
   prefix?: boolean;
-  matchAll?: boolean;
   columns?: string[];
   filter?: (qb: QueryBuilder) => QueryBuilder;
   emptyBehavior?: 'empty' | 'all';
@@ -719,7 +751,19 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
 
     const fuzzy = options?.fuzzy ?? this.config.fuzzy ?? true;
     const prefix = options?.prefix ?? this.config.prefix ?? true;
-    const matchAll = options?.matchAll ?? this.config.matchAll ?? true;
+    const activeMatchOpts: QueryMatchOptions = hasQueryMatchOption(options)
+      ? {
+          matchAll: options?.matchAll,
+          combineWith: options?.combineWith,
+          minShouldMatch: options?.minShouldMatch,
+        }
+      : hasQueryMatchOption(this.config)
+        ? {
+            matchAll: this.config.matchAll,
+            combineWith: this.config.combineWith,
+            minShouldMatch: this.config.minShouldMatch,
+          }
+        : { matchAll: true };
     const threshold = options?.threshold ?? this.config.threshold ?? 0;
 
     if (
@@ -736,7 +780,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     const scoreExpr = multiFuzzyScore(this.fields, q, {
       fuzzy,
       prefix,
-      matchAll,
+      ...activeMatchOpts,
       locale: this.analyzer.locale,
       analyzerId: activeAnalyzerKey,
     });
@@ -816,6 +860,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
       tokenize: this.analyzerHooks.tokenize,
       fuzzy: this.config.fuzzy,
       prefix: this.config.prefix,
+      matchAll: this.config.matchAll,
+      combineWith: this.config.combineWith,
+      minShouldMatch: this.config.minShouldMatch,
       highlightTag: this.config.highlightTag,
       highlightClass: this.config.highlightClass,
       snippetLength: this.config.snippetLength,
@@ -994,6 +1041,13 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     const openOrCreate = async (): Promise<FtsIndex<T>> => {
       const exists = await this.db.hasTable(shadowTable);
       if (exists) {
+        const matchOverrides: QueryMatchOptions = hasQueryMatchOption(this.config)
+          ? {
+              matchAll: this.config.matchAll,
+              combineWith: this.config.combineWith,
+              minShouldMatch: this.config.minShouldMatch,
+            }
+          : {};
         return openFtsIndex<T>(this.db, name, {
           autoSync: pOpts.autoSync,
           autoOptimizeThreshold: pOpts.autoOptimizeThreshold,
@@ -1001,6 +1055,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
           analyzer: this.config.analyzer,
           normalize: this.analyzerHooks.normalize,
           tokenize: this.analyzerHooks.tokenize,
+          ...matchOverrides,
           highlightTag: this.config.highlightTag,
           highlightClass: this.config.highlightClass,
           snippetLength: this.config.snippetLength,
@@ -1020,6 +1075,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
         tokenize: this.analyzerHooks.tokenize,
         fuzzy: this.config.fuzzy,
         prefix: this.config.prefix,
+        matchAll: this.config.matchAll,
+        combineWith: this.config.combineWith,
+        minShouldMatch: this.config.minShouldMatch,
         highlightTag: this.config.highlightTag,
         highlightClass: this.config.highlightClass,
         snippetLength: this.config.snippetLength,
@@ -1131,6 +1189,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
           threshold: options?.threshold ?? this.config.threshold,
           fuzzy: options?.fuzzy,
           prefix: options?.prefix,
+          matchAll: options?.matchAll,
+          combineWith: options?.combineWith,
+          minShouldMatch: options?.minShouldMatch,
           columns: options?.columns,
           filter: options?.filter,
         });
@@ -1148,6 +1209,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
             threshold: options?.threshold ?? this.config.threshold,
             fuzzy: options?.fuzzy,
             prefix: options?.prefix,
+            matchAll: options?.matchAll,
+            combineWith: options?.combineWith,
+            minShouldMatch: options?.minShouldMatch,
           });
         }
         const idRows = (await options
@@ -1167,6 +1231,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
         threshold: options?.threshold ?? this.config.threshold,
         fuzzy: options?.fuzzy,
         prefix: options?.prefix,
+        matchAll: options?.matchAll,
+        combineWith: options?.combineWith,
+        minShouldMatch: options?.minShouldMatch,
         allowedIdKeys,
       });
 
@@ -1336,6 +1403,9 @@ export function searchInMemory<T extends Record<string, any>>(
       threshold: options.threshold,
       fuzzy: options.fuzzy,
       prefix: options.prefix,
+      matchAll: options.matchAll,
+      combineWith: options.combineWith,
+      minShouldMatch: options.minShouldMatch,
     });
   }
 

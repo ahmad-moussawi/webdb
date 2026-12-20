@@ -902,7 +902,152 @@ export function wordCount(text: unknown): number {
 // 4. Multi-Field Relevance Scoring
 // ============================================================================
 
-export interface ScoreOptions extends MatchOptions, AnalyzerHooks {
+export type QueryCombineMode = 'AND' | 'OR';
+
+export interface QueryMatchOptions {
+  /** If true, every unique query term must match in at least one field. */
+  matchAll?: boolean;
+  /** Boolean term combination mode (`'AND'` or `'OR'`). Takes precedence over `matchAll`. */
+  combineWith?: QueryCombineMode;
+  /**
+   * Minimum number of unique query terms that must match (takes precedence over
+   * `combineWith` and `matchAll`):
+   * - integer `>= 1`: exact minimum count
+   * - decimal `0 < n < 1`: fraction of unique terms (`Math.floor(total * n + 1e-9)`)
+   * - negative integer `<= -1`: `total + Math.trunc(n)`
+   * - negative decimal `-1 < n < 0`: `total - Math.floor(total * -n + 1e-9)`
+   * - percentage string e.g. `'75%'` or `'-25%'`
+   * Results are clamped to `[1, uniqueTermCount]`.
+   */
+  minShouldMatch?: number | string;
+}
+
+export interface UniqueQueryTerm {
+  term: string;
+  count: number;
+}
+
+function parseCombineWith(val: unknown): QueryCombineMode | undefined {
+  if (typeof val !== 'string') return undefined;
+  const mode = val.trim().toUpperCase();
+  if (mode === 'AND' || mode === 'OR') return mode;
+  return undefined;
+}
+
+/**
+ * Returns true if any query-matching option (`minShouldMatch`, valid `combineWith`,
+ * or `matchAll`) is explicitly defined.
+ */
+export function hasQueryMatchOption(opts?: QueryMatchOptions): boolean {
+  if (!opts) return false;
+  return (
+    opts.minShouldMatch !== undefined ||
+    parseCombineWith(opts.combineWith) !== undefined ||
+    opts.matchAll !== undefined
+  );
+}
+
+/**
+ * Deduplicates tokenized query terms while preserving first-occurrence order
+ * and counting multiplicity so repeated terms keep additive scoring without
+ * inflating unique matched-term counts.
+ */
+export function deduplicateQueryTerms(tokens: readonly string[]): UniqueQueryTerm[] {
+  const indexMap = new Map<string, number>();
+  const result: UniqueQueryTerm[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const term = tokens[i];
+    const existingIdx = indexMap.get(term);
+    if (existingIdx !== undefined) {
+      result[existingIdx].count += 1;
+    } else {
+      indexMap.set(term, result.length);
+      result.push({ term, count: 1 });
+    }
+  }
+  return result;
+}
+
+function clampRequiredTerms(raw: number, total: number): number {
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(1, Math.min(total, raw));
+}
+
+function parseNumericMinShouldMatch(spec: number, total: number): number {
+  if (!Number.isFinite(spec) || spec === 0) return 1;
+  if (spec > 0) {
+    const raw = spec < 1 ? Math.floor(total * spec + 1e-9) : Math.floor(spec);
+    return clampRequiredTerms(raw, total);
+  }
+  const raw =
+    spec > -1
+      ? total - Math.floor(total * -spec + 1e-9)
+      : total + Math.trunc(spec);
+  return clampRequiredTerms(raw, total);
+}
+
+function parseMinShouldMatch(spec: number | string, total: number): number {
+  if (typeof spec === 'number') {
+    return parseNumericMinShouldMatch(spec, total);
+  }
+  const trimmed = String(spec).trim();
+  if (!trimmed) return 1;
+  if (trimmed.endsWith('%')) {
+    const pct = Number(trimmed.slice(0, -1).trim());
+    if (!Number.isFinite(pct) || pct === 0) return 1;
+    const raw =
+      pct > 0
+        ? Math.floor((total * pct) / 100 + 1e-9)
+        : total - Math.floor((total * -pct) / 100 + 1e-9);
+    return clampRequiredTerms(raw, total);
+  }
+  return parseNumericMinShouldMatch(Number(trimmed), total);
+}
+
+/**
+ * Resolves the required number of unique matching query terms for a query.
+ *
+ * Precedence:
+ * 1. If `options` sets any match option, resolve solely from `options`.
+ * 2. Otherwise, if `defaults` sets any match option, resolve from `defaults`.
+ * 3. Otherwise, use `fallbackMode` (`'AND'` -> all terms, `'OR'` -> 1).
+ *
+ * Within an options object: `minShouldMatch` > `combineWith` > `matchAll`.
+ */
+export function resolveRequiredTermCount(
+  uniqueTermCount: number,
+  options?: QueryMatchOptions,
+  defaults?: QueryMatchOptions,
+  fallbackMode: QueryCombineMode = 'OR'
+): number {
+  if (!Number.isFinite(uniqueTermCount)) return 0;
+  const total = Math.floor(uniqueTermCount);
+  if (total <= 0) return 0;
+
+  const active = hasQueryMatchOption(options)
+    ? options!
+    : hasQueryMatchOption(defaults)
+      ? defaults!
+      : undefined;
+
+  if (!active) {
+    return fallbackMode === 'AND' ? total : 1;
+  }
+
+  if (active.minShouldMatch !== undefined) {
+    return parseMinShouldMatch(active.minShouldMatch, total);
+  }
+  const combineMode = parseCombineWith(active.combineWith);
+  if (combineMode !== undefined) {
+    return combineMode === 'AND' ? total : 1;
+  }
+  if (active.matchAll !== undefined) {
+    return active.matchAll ? total : 1;
+  }
+  return fallbackMode === 'AND' ? total : 1;
+}
+
+export interface ScoreOptions extends MatchOptions, AnalyzerHooks, QueryMatchOptions {
   /** If true, every query token must match in at least one field. Defaults to true. */
   matchAll?: boolean;
   locale?: string;
@@ -922,11 +1067,20 @@ export function scoreRow(
   const tokens = active.tokenize(query);
   if (tokens.length === 0) return 0;
 
-  const matchAll = options?.matchAll !== false;
+  const uniqueTerms = deduplicateQueryTerms(tokens);
+  const requiredMatches = resolveRequiredTermCount(
+    uniqueTerms.length,
+    options,
+    undefined,
+    'AND'
+  );
+  const isAnd = requiredMatches === uniqueTerms.length;
   const fieldTokenLists = fieldValues.map((v) => active.tokenize(v));
 
   let totalScore = 0;
-  for (const token of tokens) {
+  let matchedCount = 0;
+  for (let ti = 0; ti < uniqueTerms.length; ti++) {
+    const { term: token, count } = uniqueTerms[ti];
     let bestScoreForToken = 0;
 
     for (let i = 0; i < fieldValues.length; i++) {
@@ -942,14 +1096,16 @@ export function scoreRow(
       }
     }
 
-    if (bestScoreForToken === 0 && matchAll) {
-      return 0;
+    if (bestScoreForToken === 0) {
+      if (isAnd) return 0;
+      continue;
     }
 
-    totalScore += bestScoreForToken;
+    matchedCount += 1;
+    totalScore += bestScoreForToken * count;
   }
 
-  return totalScore;
+  return matchedCount >= requiredMatches ? totalScore : 0;
 }
 
 // ============================================================================

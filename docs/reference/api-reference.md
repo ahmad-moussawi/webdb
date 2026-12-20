@@ -254,18 +254,18 @@ Zero-dependency browser-native full-text and typo-tolerant search extension powe
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| **`SearchIndex`** | `new SearchIndex(db, config)` | High-level search manager coordinating field weighting, ranking, snippets, highlights, cached BM25 mode (`invalidateCache()`, `destroy()`), and optional `persisted` FTS backing (`getFtsIndex()`). |
+| **`SearchIndex`** | `new SearchIndex(db, config)` | High-level search manager coordinating field weighting, ranking, snippets, highlights, query semantics (`matchAll`, `combineWith`, `minShouldMatch`), cached BM25 mode (`invalidateCache()`, `destroy()`), and optional `persisted` FTS backing (`getFtsIndex()`). |
 | **`createSearchIndex`** | `createSearchIndex(db, config)` | Factory function returning a `SearchIndex` instance. |
 | **`registerFuzzySearch`** | `registerFuzzySearch(db: WebDB): void` | Registers low-level UDFs (`fuzzy`, `fuzzy_score`, `search_score`, `highlight`, `snippet`, `word_count`, `normalize_text`). |
 | **`fuzzyMatch`** | `fuzzyMatch(field, query, options?): ExpressionBuilder` | QueryBuilder helper for `.where()` filtering with typo tolerance. |
 | **`fuzzyScore`** | `fuzzyScore(field, query, options?): ExpressionBuilder` | Computes single-column relevance score in `.select()` and `.orderBy()`. |
-| **`multiFuzzyScore`**| `multiFuzzyScore(fields, query, options?): ExpressionBuilder` | Computes weighted multi-column relevance score in `.select()` and `.orderBy()`. |
+| **`multiFuzzyScore`**| `multiFuzzyScore(fields, query, options?): ExpressionBuilder` | Computes weighted multi-column relevance score in `.select()` and `.orderBy()` (supports `matchAll`, `combineWith`, `minShouldMatch`). |
 | **`highlightExpr`** | `highlightExpr(field, query, options?): ExpressionBuilder` | QueryBuilder expression projecting HTML-escaped text with `<mark>` tags around matches. |
 | **`snippetExpr`** | `snippetExpr(field, query, options?): ExpressionBuilder` | QueryBuilder expression projecting highlighted context excerpts around matches with ellipses. |
-| **`searchInMemory`** | `searchInMemory(items, query, options): SearchResult<T>` | Pure in-memory search utility over arbitrary JavaScript arrays without touching the database. |
-| **`BM25Index`** | `new BM25Index(config)` | Inverted-index BM25 scorer with Robertson-Spärck Jones IDF, exact/prefix/fuzzy vocab caches, and incremental CRUD (`addDocument`, `updateDocument`, `removeDocument`, `hasDocument`, `clear`). |
-| **`bm25Score`** | `bm25Score(fields, query, config?): ExpressionBuilder` | QueryBuilder expression computing multi-field BM25 score. |
-| **`FtsIndex`** | `new FtsIndex(db, meta, options?)` | Persisted inverted FTS index stored in a `TableFlag.SYSTEM` shadow table (`_webdb_fts_<name>`) with lazy block loading and ACID delta sync (`.search()`, `.rebuild()`, `.optimize()`, `.stats()`, `.close()`, `.drop()`). |
+| **`searchInMemory`** | `searchInMemory(items, query, options): SearchResult<T>` | Pure in-memory search utility over arbitrary JavaScript arrays without touching the database (supports fuzzy & BM25, `matchAll`, `combineWith`, `minShouldMatch`). |
+| **`BM25Index`** | `new BM25Index(config)` | Inverted-index BM25 scorer with Robertson-Spärck Jones IDF, exact/prefix/fuzzy vocab caches, query semantics (`matchAll`, `combineWith`, `minShouldMatch`), and incremental CRUD (`addDocument`, `updateDocument`, `removeDocument`, `hasDocument`, `clear`). |
+| **`bm25Score`** | `bm25Score(fields, query, config?): ExpressionBuilder` | QueryBuilder expression computing multi-field BM25 score (supports `matchAll`, `combineWith`, `minShouldMatch`). |
+| **`FtsIndex`** | `new FtsIndex(db, meta, options?)` | Persisted inverted FTS index stored in a `TableFlag.SYSTEM` shadow table (`_webdb_fts_<name>`) with lazy block loading, persisted query semantics (`matchAll`, `combineWith`, `minShouldMatch`), and ACID delta sync (`.search()`, `.rebuild()`, `.optimize()`, `.stats()`, `.close()`, `.drop()`). |
 | **`createFtsIndex`** | `createFtsIndex(db, config): Promise<FtsIndex<T>>` | Creates a persisted FTS shadow-table index, builds sorted binary term blocks, and attaches incremental ACID sync hooks. |
 | **`openFtsIndex`** | `openFtsIndex(db, nameOrSelector, options?): Promise<FtsIndex<T>>` | Opens an existing persisted FTS index by name or `{ table }` with zero writes (works on `readOnly` snapshots). |
 | **`dropFtsIndex`** | `dropFtsIndex(db, name): Promise<boolean>` | Drops a persisted FTS index's backing `_webdb_fts_<name>` shadow table. |
@@ -281,6 +281,7 @@ Zero-dependency browser-native full-text and typo-tolerant search extension powe
 | **`ENGLISH_STOP_WORDS`** | `readonly string[]` | Built-in English stop-word list. |
 | **`createAnalyzer`** | `createAnalyzer(config?): ResolvedAnalyzer` | Builds a reusable analyzer pipeline from a preset (`'default' \| 'arabic'`), stop-word list, or custom `normalize` / `tokenize` hooks. |
 | **`resolveAnalyzer`** | `resolveAnalyzer(hooks?): ResolvedAnalyzer` | Resolves analyzer hooks consistently across `tokenize`, `highlight`, `snippet`, `scoreRow`, `BM25Index`, `FtsIndex`, and `SearchIndex`. |
+| **`resolveRequiredTermCount`** | `resolveRequiredTermCount(uniqueTermCount, options?, defaults?, fallbackMode?): number` | Resolves required unique matching query terms from `minShouldMatch`, `combineWith` (`'AND' \| 'OR'`), and `matchAll` with consistent override precedence and clamping. |
 | **`tokenize`** | `tokenize(val: unknown, localeOrOptions?: string \| AnalyzerHooks): string[]` | Word tokenization using native `Intl.Segmenter` with optional locale or analyzer hooks. |
 | **`damerauLevenshtein`** | `damerauLevenshtein(a, b, maxDistance?): number` | Optimal string alignment edit distance accounting for adjacent transpositions. |
 | **`highlight`** | `highlight(text, query, options?): string` | Pure HTML highlighting function. |

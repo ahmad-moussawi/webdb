@@ -254,6 +254,37 @@ index.removeDocument(2);
 const hits = index.search('high performance storage', { limit: 10, offset: 0 });
 ```
 
+### Query Matching Semantics (`matchAll`, `combineWith`, `minShouldMatch`)
+
+`BM25Index`, `FtsIndex`, `SearchIndex`, `searchInMemory`, `scoreRow`, `multiFuzzyScore`, and `bm25Score` share consistent boolean term-matching options:
+
+- **`matchAll?: boolean`**: When `true`, every **unique** query token must match (after normalization and stop-word filtering).
+- **`combineWith?: 'AND' | 'OR'`**: Boolean term combination mode. Defaults to `'OR'` for BM25/FTS (`BM25Index`, `FtsIndex`, `bm25Score`, `SearchIndex` with `algorithm: 'bm25'` or `persisted: true`, and `searchInMemory` with `algorithm: 'bm25'`) and `'AND'` for fuzzy scoring (`SearchIndex` in fuzzy mode, `searchInMemory` in fuzzy mode, `scoreRow`, and `multiFuzzyScore`).
+- **`minShouldMatch?: number | string`**: Minimum number of unique query tokens required to match (results are clamped to `[1, uniqueTermCount]`):
+  - Positive integer `>= 1` (e.g. `2`): exact minimum count.
+  - Decimal `0 < n < 1` (e.g. `0.75`): fraction of unique terms (`floor(total * n)`).
+  - Negative integer `<= -1` (e.g. `-1`): `total + n` (allow up to `|n|` missing terms).
+  - Negative decimal `-1 < n < 0` (e.g. `-0.25`): `total - floor(total * |n|)`.
+  - Percentage string (e.g. `'75%'`, `'-25%'`): percentage of unique terms.
+
+**Precedence:** Per-query options cleanly override index-level defaults (even across different aliases, e.g. passing `{ combineWith: 'OR' }` overrides an index configured with `minShouldMatch: 3`). Within a single options object, precedence is `minShouldMatch` > `combineWith` > `matchAll`. Duplicate query tokens are deduplicated for match-count checks while preserving additive relevance scoring.
+
+```ts
+// Require all 4 terms on a multi-word BM25 or persisted FTS query:
+const exactAll = await fts.search('relational storage engine wal', { combineWith: 'AND' });
+
+// Require at least 3 of 4 terms (75%):
+const most = index.search('relational storage engine wal', { minShouldMatch: '75%' });
+
+// Persist default AND semantics inside a .webdb snapshot (zero-config on read-only open):
+const ftsAnd = await createFtsIndex(db, {
+  name: 'articles_and',
+  table: 'articles',
+  fields: ['title', 'body'],
+  combineWith: 'AND',
+});
+```
+
 ### 2. Cached Table-Level BM25 with `SearchIndex`
 
 In non-persisted BM25 mode, `SearchIndex` builds the inverted `BM25Index` once and keeps it incrementally synchronized via `db.subscribe()`. Call `invalidateCache()` to force a rebuild or `destroy()` / `close()` to detach listeners when you're done:
