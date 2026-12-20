@@ -16,6 +16,11 @@ import {
 
 export {
   normalizeText,
+  normalizeArabic,
+  ARABIC_STOP_WORDS,
+  ENGLISH_STOP_WORDS,
+  createAnalyzer,
+  resolveAnalyzer,
   tokenize,
   ngrams,
   wordNgrams,
@@ -30,6 +35,15 @@ export {
   snippet,
   wordCount,
   scoreRow,
+  type ArabicNormalizeOptions,
+  type TextNormalizer,
+  type TextTokenizer,
+  type AnalyzerPreset,
+  type AnalyzerConfig,
+  type AnalyzerOption,
+  type AnalyzerHooks,
+  type SerializedAnalyzerConfig,
+  type ResolvedAnalyzer,
   type MatchKind,
   type MatchOptions,
   type HighlightOptions,
@@ -67,18 +81,26 @@ export {
 
 import {
   encodeDocIdKey,
+  hasCustomAnalyzerOptions,
   highlight,
   normalizeFieldConfigs,
   normalizeIdValue,
   normalizeText,
+  resolveAnalyzer,
   scoreRow,
   snippet,
   wordCount,
   ngramSimilarity,
+  type AnalyzerConfig,
+  type AnalyzerHooks,
+  type AnalyzerOption,
+  type ResolvedAnalyzer,
   type ScoreOptions,
   type SearchFieldConfig,
   type SearchHit,
   type SearchResult,
+  type TextNormalizer,
+  type TextTokenizer,
 } from './primitives.ts';
 import { BM25Index, computeBM25ScoreRow, type MultiScoreField } from './bm25.ts';
 import {
@@ -89,8 +111,71 @@ import {
 } from './fts.ts';
 
 // ============================================================================
-// 1. Low-Level UDF Registration & Expression Helpers
+// 1. Per-DB Analyzer Registry & Low-Level UDF Registration
 // ============================================================================
+
+const dbAnalyzers = new WeakMap<WebDB, Map<string, AnalyzerHooks>>();
+let nextAnalyzerId = 1;
+
+function registerDbAnalyzer(db: WebDB, hooks: AnalyzerHooks): string {
+  let map = dbAnalyzers.get(db);
+  if (!map) {
+    map = new Map<string, AnalyzerHooks>();
+    dbAnalyzers.set(db, map);
+  }
+  const id = `__an_${nextAnalyzerId++}`;
+  map.set(id, hooks);
+  return id;
+}
+
+function unregisterDbAnalyzer(db: WebDB, id: string | null): void {
+  if (!id) return;
+  dbAnalyzers.get(db)?.delete(id);
+}
+
+function lookupDbAnalyzerHooks(
+  db: WebDB,
+  analyzerKey: unknown
+): AnalyzerHooks | undefined {
+  if (!analyzerKey) return undefined;
+  if (typeof analyzerKey === 'string') {
+    const registered = dbAnalyzers.get(db)?.get(analyzerKey);
+    if (registered) return registered;
+    if (analyzerKey === 'arabic' || analyzerKey === 'default') {
+      return { analyzer: analyzerKey };
+    }
+    try {
+      const parsed = JSON.parse(analyzerKey);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          analyzer: parsed,
+          locale: typeof parsed.locale === 'string' && parsed.locale ? parsed.locale : undefined,
+        };
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof analyzerKey === 'object') {
+    const obj = analyzerKey as Record<string, any>;
+    return {
+      analyzer: obj as AnalyzerOption,
+      locale: typeof obj.locale === 'string' && obj.locale ? obj.locale : undefined,
+    };
+  }
+  return undefined;
+}
+
+function serializeAnalyzerKeyArg(
+  analyzer?: AnalyzerOption,
+  analyzerId?: string | null,
+  locale?: string
+): string {
+  if (analyzerId) return analyzerId;
+  if (!analyzer && !locale) return '';
+  const resolved = resolveAnalyzer({ analyzer, locale });
+  return JSON.stringify({ ...resolved.serialized, locale: resolved.locale });
+}
 
 function registerBatchUdf(
   db: WebDB,
@@ -111,8 +196,10 @@ function registerBatchUdf(
  * - `fuzzy_score(field, query, [weight=1], [fuzzy=1], [prefix=1])` -> number
  * - `search_score(query, configJson, ...fields)` -> number
  * - `relevance(title, body, tags, query, fuzzy)` -> number (demo compatibility)
- * - `highlight(text, query, [fuzzy=1], [prefix=1], [tag='mark'], [class=''])` -> string
- * - `snippet(text, query, [fuzzy=1], [prefix=1], [size=140], [tag='mark'], [class=''], [ellipsis='…'])` -> string
+ * - `highlight(text, query, [fuzzy=1], [prefix=1], [tag='mark'], [class=''], [analyzerKey=''])` -> string
+ * - `snippet(text, query, [fuzzy=1], [prefix=1], [size=140], [tag='mark'], [class=''], [ellipsis='…'], [analyzerKey=''])` -> string
+ * - `ngram_similarity(a, b, [n=3])` -> number
+ * - `bm25_score(query, configJson, ...fields)` -> number
  * - `word_count(text)` -> number
  * - `normalize_text(text)` -> string
  */
@@ -165,8 +252,15 @@ export function registerFuzzySearch(db: WebDB): void {
       const fuzzy = config.fuzzy === undefined ? true : Number(config.fuzzy) === 1;
       const prefix = config.prefix === undefined ? true : Number(config.prefix) === 1;
       const matchAll = config.matchAll === undefined ? true : Number(config.matchAll) === 1;
+      const analyzerHooks = lookupDbAnalyzerHooks(db, config.analyzerId ?? config.analyzer);
 
-      return scoreRow(fieldValues, weights, q, { fuzzy, prefix, matchAll });
+      return scoreRow(fieldValues, weights, q, {
+        ...analyzerHooks,
+        locale: config.locale ?? analyzerHooks?.locale,
+        fuzzy,
+        prefix,
+        matchAll,
+      });
     }
   );
 
@@ -178,13 +272,21 @@ export function registerFuzzySearch(db: WebDB): void {
       fuzzy?: unknown,
       prefix?: unknown,
       tag?: unknown,
-      className?: unknown
+      className?: unknown,
+      analyzerKey?: unknown
     ) => {
       const f = fuzzy === undefined ? true : Number(fuzzy) === 1;
       const p = prefix === undefined ? true : Number(prefix) === 1;
       const t = tag ? String(tag) : undefined;
       const c = className ? String(className) : undefined;
-      return highlight(text, query, { fuzzy: f, prefix: p, tag: t, className: c });
+      const analyzerHooks = lookupDbAnalyzerHooks(db, analyzerKey);
+      return highlight(text, query, {
+        ...analyzerHooks,
+        fuzzy: f,
+        prefix: p,
+        tag: t,
+        className: c,
+      });
     },
     returnType: DataType.TEXT,
   });
@@ -199,7 +301,8 @@ export function registerFuzzySearch(db: WebDB): void {
       size?: unknown,
       tag?: unknown,
       className?: unknown,
-      ellipsis?: unknown
+      ellipsis?: unknown,
+      analyzerKey?: unknown
     ) => {
       const f = fuzzy === undefined ? true : Number(fuzzy) === 1;
       const p = prefix === undefined ? true : Number(prefix) === 1;
@@ -207,7 +310,9 @@ export function registerFuzzySearch(db: WebDB): void {
       const t = tag ? String(tag) : undefined;
       const c = className ? String(className) : undefined;
       const el = ellipsis ? String(ellipsis) : undefined;
+      const analyzerHooks = lookupDbAnalyzerHooks(db, analyzerKey);
       return snippet(text, query, {
+        ...analyzerHooks,
         fuzzy: f,
         prefix: p,
         size: s,
@@ -269,7 +374,22 @@ export function registerFuzzySearch(db: WebDB): void {
     'bm25_score',
     DataType.FLOAT64,
     (query: unknown, configJson: unknown, ...fieldValues: unknown[]) => {
-      return computeBM25ScoreRow(query, configJson, fieldValues);
+      let config: any = {};
+      try {
+        config = typeof configJson === 'string' ? JSON.parse(configJson) : configJson ?? {};
+      } catch {
+        config = {};
+      }
+      const analyzerHooks = lookupDbAnalyzerHooks(db, config.analyzerId ?? config.analyzer);
+      if (analyzerHooks) {
+        config = {
+          ...config,
+          analyzer: analyzerHooks.analyzer ?? config.analyzer,
+          locale: config.locale ?? analyzerHooks.locale,
+        };
+        return computeBM25ScoreRow(query, config, fieldValues, analyzerHooks);
+      }
+      return computeBM25ScoreRow(query, config, fieldValues);
     }
   );
 }
@@ -306,31 +426,58 @@ export function fuzzyScore(
 export function multiFuzzyScore(
   fields: (string | MultiScoreField)[],
   query: string,
-  options?: { fuzzy?: boolean; prefix?: boolean; matchAll?: boolean }
+  options?: {
+    fuzzy?: boolean;
+    prefix?: boolean;
+    matchAll?: boolean;
+    locale?: string;
+    analyzer?: AnalyzerOption;
+    analyzerId?: string;
+  }
 ): ExpressionBuilder {
   const normFields = fields.map((f) =>
     typeof f === 'string' ? { name: f, weight: 1 } : { name: f.name, weight: f.weight ?? 1 }
   );
-  const config = JSON.stringify({
+  const config: Record<string, unknown> = {
     weights: normFields.map((f) => f.weight),
     fuzzy: options?.fuzzy !== false ? 1 : 0,
     prefix: options?.prefix !== false ? 1 : 0,
     matchAll: options?.matchAll !== false ? 1 : 0,
-  });
+  };
+  if (options?.locale) config.locale = options.locale;
+  if (options?.analyzerId) config.analyzerId = options.analyzerId;
+  else if (options?.analyzer) {
+    config.analyzer = resolveAnalyzer({
+      analyzer: options.analyzer,
+      locale: options.locale,
+    }).serialized;
+  }
   const cols = normFields.map((f) => col(f.name));
-  return fn('search_score', lit(query), lit(config), ...cols);
+  return fn('search_score', lit(query), lit(JSON.stringify(config)), ...cols);
 }
 
 /** Creates an expression projecting highlighted text for a field. */
 export function highlightExpr(
   field: string,
   query: string,
-  options?: { fuzzy?: boolean; prefix?: boolean; tag?: string; className?: string }
+  options?: {
+    fuzzy?: boolean;
+    prefix?: boolean;
+    tag?: string;
+    className?: string;
+    locale?: string;
+    analyzer?: AnalyzerOption;
+    analyzerId?: string;
+  }
 ): ExpressionBuilder {
   const f = options?.fuzzy !== false ? 1 : 0;
   const p = options?.prefix !== false ? 1 : 0;
   const tag = options?.tag ?? 'mark';
   const className = options?.className ?? '';
+  const analyzerKey = serializeAnalyzerKeyArg(options?.analyzer, options?.analyzerId, options?.locale);
+  if (analyzerKey) {
+    return fn('highlight', col(field), lit(query), lit(f), lit(p), lit(tag), lit(className), lit(analyzerKey));
+  }
   return fn('highlight', col(field), lit(query), lit(f), lit(p), lit(tag), lit(className));
 }
 
@@ -345,6 +492,9 @@ export function snippetExpr(
     tag?: string;
     className?: string;
     ellipsis?: string;
+    locale?: string;
+    analyzer?: AnalyzerOption;
+    analyzerId?: string;
   }
 ): ExpressionBuilder {
   const f = options?.fuzzy !== false ? 1 : 0;
@@ -353,6 +503,21 @@ export function snippetExpr(
   const tag = options?.tag ?? 'mark';
   const className = options?.className ?? '';
   const ellipsis = options?.ellipsis ?? '…';
+  const analyzerKey = serializeAnalyzerKeyArg(options?.analyzer, options?.analyzerId, options?.locale);
+  if (analyzerKey) {
+    return fn(
+      'snippet',
+      col(field),
+      lit(query),
+      lit(f),
+      lit(p),
+      lit(size),
+      lit(tag),
+      lit(className),
+      lit(ellipsis),
+      lit(analyzerKey)
+    );
+  }
   return fn(
     'snippet',
     col(field),
@@ -406,6 +571,9 @@ export interface SearchIndexConfig<T = Record<string, unknown>> {
   snippetLength?: number;
   snippetEllipsis?: string;
   locale?: string;
+  analyzer?: AnalyzerOption;
+  normalize?: TextNormalizer;
+  tokenize?: TextTokenizer;
 }
 
 export interface SearchQueryOptions {
@@ -448,6 +616,10 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
   private tableColumnsSchemaVersion = -1;
   private idColType?: DataType;
   private readonly config: SearchIndexConfig<T>;
+  private readonly analyzer: ResolvedAnalyzer;
+  private readonly analyzerHooks: AnalyzerHooks;
+  private analyzerId: string | null = null;
+  private serializedAnalyzerKey: string | null = null;
 
   // Cached in-memory BM25 state
   private cachedBM25: BM25Index<T> | null = null;
@@ -475,6 +647,29 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     this.table = config.table;
     this.idField = config.idField ?? 'id';
     this.fields = normalizeFieldConfigs(config.fields);
+
+    const rawAnalyzerObj =
+      config.analyzer && typeof config.analyzer === 'object'
+        ? (config.analyzer as AnalyzerConfig)
+        : undefined;
+    this.analyzerHooks = {
+      analyzer: config.analyzer,
+      normalize: config.normalize ?? rawAnalyzerObj?.normalize,
+      tokenize: config.tokenize ?? rawAnalyzerObj?.tokenize,
+      locale: config.locale,
+    };
+    this.analyzer = resolveAnalyzer(this.analyzerHooks);
+    if (this.analyzer.hasCustomNormalize || this.analyzer.hasCustomTokenize) {
+      this.analyzerId = registerDbAnalyzer(this.db, {
+        ...this.analyzerHooks,
+        locale: this.analyzer.locale,
+      });
+    } else if (hasCustomAnalyzerOptions(this.analyzerHooks)) {
+      this.serializedAnalyzerKey = JSON.stringify({
+        ...this.analyzer.serialized,
+        locale: this.analyzer.locale,
+      });
+    }
 
     registerFuzzySearch(this.db);
   }
@@ -527,7 +722,24 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
     const matchAll = options?.matchAll ?? this.config.matchAll ?? true;
     const threshold = options?.threshold ?? this.config.threshold ?? 0;
 
-    const scoreExpr = multiFuzzyScore(this.fields, q, { fuzzy, prefix, matchAll });
+    if (
+      !this.analyzerId &&
+      (this.analyzer.hasCustomNormalize || this.analyzer.hasCustomTokenize)
+    ) {
+      this.analyzerId = registerDbAnalyzer(this.db, {
+        ...this.analyzerHooks,
+        locale: this.analyzer.locale,
+      });
+    }
+    const activeAnalyzerKey =
+      this.analyzerId ?? this.serializedAnalyzerKey ?? undefined;
+    const scoreExpr = multiFuzzyScore(this.fields, q, {
+      fuzzy,
+      prefix,
+      matchAll,
+      locale: this.analyzer.locale,
+      analyzerId: activeAnalyzerKey,
+    });
 
     const baseCols =
       options?.columns ?? this.tableColumns ?? [this.idField, ...this.fields.map((f) => f.name)];
@@ -546,6 +758,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
             prefix,
             tag: this.config.highlightTag,
             className: this.config.highlightClass,
+            analyzerId: activeAnalyzerKey,
           }).as(`_search_hl_${f.name}`)
         );
       }
@@ -559,6 +772,7 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
             tag: this.config.highlightTag,
             className: this.config.highlightClass,
             ellipsis: this.config.snippetEllipsis,
+            analyzerId: activeAnalyzerKey,
           }).as(`_search_snip_${f.name}`)
         );
       }
@@ -596,7 +810,10 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
       idField: this.idField,
       k1: this.config.bm25?.k1,
       b: this.config.bm25?.b,
-      locale: this.config.locale,
+      locale: this.analyzer.locale,
+      analyzer: this.config.analyzer,
+      normalize: this.analyzerHooks.normalize,
+      tokenize: this.analyzerHooks.tokenize,
       fuzzy: this.config.fuzzy,
       prefix: this.config.prefix,
       highlightTag: this.config.highlightTag,
@@ -781,6 +998,9 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
           autoSync: pOpts.autoSync,
           autoOptimizeThreshold: pOpts.autoOptimizeThreshold,
           blockTargetBytes: pOpts.blockTargetBytes,
+          analyzer: this.config.analyzer,
+          normalize: this.analyzerHooks.normalize,
+          tokenize: this.analyzerHooks.tokenize,
           highlightTag: this.config.highlightTag,
           highlightClass: this.config.highlightClass,
           snippetLength: this.config.snippetLength,
@@ -794,7 +1014,10 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
         idField: this.idField,
         k1: this.config.bm25?.k1,
         b: this.config.bm25?.b,
-        locale: this.config.locale,
+        locale: this.analyzer.locale,
+        analyzer: this.config.analyzer,
+        normalize: this.analyzerHooks.normalize,
+        tokenize: this.analyzerHooks.tokenize,
         fuzzy: this.config.fuzzy,
         prefix: this.config.prefix,
         highlightTag: this.config.highlightTag,
@@ -839,6 +1062,8 @@ export class SearchIndex<T extends Record<string, unknown> = Record<string, unkn
    */
   destroy(): void {
     this.isDestroyed = true;
+    unregisterDbAnalyzer(this.db, this.analyzerId);
+    this.analyzerId = null;
     if (this.cacheUnsubscribe) {
       this.cacheUnsubscribe();
       this.cacheUnsubscribe = null;
@@ -1094,6 +1319,9 @@ export function searchInMemory<T extends Record<string, any>>(
       k1: options.bm25?.k1,
       b: options.bm25?.b,
       locale: options.locale,
+      analyzer: options.analyzer,
+      normalize: options.normalize,
+      tokenize: options.tokenize,
       fuzzy: options.fuzzy,
       prefix: options.prefix,
       highlightTag: options.tag,
@@ -1118,11 +1346,12 @@ export function searchInMemory<T extends Record<string, any>>(
   const size = options.snippetLength ?? 140;
   const ellipsis = options.snippetEllipsis ?? '…';
 
+  const active = resolveAnalyzer(options);
   const scored: SearchHit<T>[] = [];
 
   for (const item of items) {
     const fieldValues = normFields.map((f) => item[f.name]);
-    const score = scoreRow(fieldValues, weights, q, options);
+    const score = scoreRow(fieldValues, weights, q, { ...options, analyzer: active });
 
     if (score > threshold) {
       const highlights: Record<string, string> = {};
@@ -1130,12 +1359,13 @@ export function searchInMemory<T extends Record<string, any>>(
 
       for (const f of normFields) {
         if (f.highlight) {
-          highlights[f.name] = highlight(item[f.name], q, { ...options, tag, className });
+          highlights[f.name] = highlight(item[f.name], q, { ...options, analyzer: active, tag, className });
         }
         if (f.snippet) {
           const s = typeof f.snippet === 'object' ? f.snippet.size ?? size : size;
           snippets[f.name] = snippet(item[f.name], q, {
             ...options,
+            analyzer: active,
             tag,
             className,
             size: s,

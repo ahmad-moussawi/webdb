@@ -15,12 +15,18 @@ import {
   encodeDocIdKey,
   highlight,
   normalizeFieldConfigs,
+  resolveAnalyzer,
   snippet,
-  tokenize,
   withinEdits,
+  type AnalyzerHooks,
+  type AnalyzerOption,
+  type ResolvedAnalyzer,
   type SearchFieldConfig,
   type SearchHit,
   type SearchResult,
+  type SerializedAnalyzerConfig,
+  type TextNormalizer,
+  type TextTokenizer,
 } from './primitives.ts';
 
 export interface MultiScoreField {
@@ -36,6 +42,9 @@ export interface BM25ConfigPayload {
   weights?: number[];
   docFreqs?: Record<string, number>;
   fuzzy?: boolean;
+  locale?: string;
+  analyzer?: AnalyzerOption | SerializedAnalyzerConfig;
+  analyzerId?: string;
 }
 
 /** Creates an expression computing multi-field BM25 relevance score. */
@@ -56,6 +65,14 @@ export function bm25Score(
     docFreqs: config?.docFreqs,
     fuzzy: config?.fuzzy,
   };
+  if (config?.locale) cfgPayload.locale = config.locale;
+  if (config?.analyzerId) cfgPayload.analyzerId = config.analyzerId;
+  else if (config?.analyzer) {
+    cfgPayload.analyzer = resolveAnalyzer({
+      analyzer: config.analyzer,
+      locale: config.locale,
+    }).serialized;
+  }
   const cols = normFields.map((f) => col(f.name));
   return fn(
     'bm25_score',
@@ -71,7 +88,8 @@ export function bm25Score(
 export function computeBM25ScoreRow(
   query: unknown,
   configJson: unknown,
-  fieldValues: unknown[]
+  fieldValues: unknown[],
+  analyzerHooks?: AnalyzerHooks
 ): number {
   const q = String(query ?? '').trim();
   if (!q) return 0;
@@ -91,14 +109,20 @@ export function computeBM25ScoreRow(
   const docFreqs = config.docFreqs ?? {};
   const fuzzy = Boolean(config.fuzzy);
 
-  const queryTokens = tokenize(q);
+  const active = resolveAnalyzer({
+    analyzer: analyzerHooks?.analyzer ?? config.analyzer,
+    normalize: analyzerHooks?.normalize,
+    tokenize: analyzerHooks?.tokenize,
+    locale: analyzerHooks?.locale ?? config.locale,
+  });
+  const queryTokens = active.tokenize(q);
   if (queryTokens.length === 0) return 0;
 
   let docLen = 0;
   const fieldTokens: string[][] = [];
   for (let i = 0; i < fieldValues.length; i++) {
     const w = weights[i] ?? 1;
-    const tokens = tokenize(fieldValues[i]);
+    const tokens = active.tokenize(fieldValues[i]);
     fieldTokens.push(tokens);
     docLen += tokens.length * w;
   }
@@ -173,6 +197,9 @@ export interface BM25IndexConfig<T = Record<string, unknown>> {
   k1?: number; // default: 1.2
   b?: number;  // default: 0.75
   locale?: string;
+  analyzer?: AnalyzerOption | SerializedAnalyzerConfig;
+  normalize?: TextNormalizer;
+  tokenize?: TextTokenizer;
   fuzzy?: boolean;
   prefix?: boolean;
   highlightTag?: string;
@@ -217,6 +244,7 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
   readonly snippetLength: number;
   readonly snippetEllipsis?: string;
 
+  private readonly analyzer: ResolvedAnalyzer;
   private fieldWeights: number[];
   private docs: Array<BM25DocEntry<T> | null> = [];
   private freeDocSlots: number[] = [];
@@ -231,10 +259,16 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
   private termsByLen = new Map<number, string[]>();
 
   constructor(config: BM25IndexConfig<T>) {
+    this.analyzer = resolveAnalyzer({
+      analyzer: config.analyzer,
+      normalize: config.normalize,
+      tokenize: config.tokenize,
+      locale: config.locale,
+    });
     this.idField = config.idField ?? 'id';
     this.k1 = config.k1 ?? 1.2;
     this.b = config.b ?? 0.75;
-    this.locale = config.locale ?? 'en';
+    this.locale = this.analyzer.locale;
     this.fuzzy = config.fuzzy ?? false;
     this.prefix = config.prefix;
     this.highlightTag = config.highlightTag;
@@ -277,7 +311,7 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
     for (let f = 0; f < this.fields.length; f++) {
       const fieldConfig = this.fields[f];
       const val = (row as any)[fieldConfig.name];
-      const tokens = tokenize(val, this.locale);
+      const tokens = this.analyzer.tokenize(val);
       const w = this.fieldWeights[f];
       docLen += tokens.length * w;
 
@@ -451,7 +485,7 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
       };
     }
 
-    const queryTokens = tokenize(q, this.locale);
+    const queryTokens = this.analyzer.tokenize(q);
     if (queryTokens.length === 0) {
       return {
         hits: [],
@@ -562,23 +596,23 @@ export class BM25Index<T extends Record<string, unknown> = Record<string, unknow
         const val = (d.row as any)[f.name];
         if (f.highlight) {
           highlights[f.name] = highlight(val, q, {
+            analyzer: this.analyzer,
             fuzzy: useFuzzy,
             prefix: hlPrefix,
             tag: this.highlightTag,
             className: this.highlightClass,
-            locale: this.locale,
           });
         }
         if (f.snippet) {
           const size = typeof f.snippet === 'object' ? (f.snippet.size ?? this.snippetLength) : this.snippetLength;
           snippets[f.name] = snippet(val, q, {
+            analyzer: this.analyzer,
             fuzzy: useFuzzy,
             prefix: hlPrefix,
             size,
             tag: this.highlightTag,
             className: this.highlightClass,
             ellipsis: this.snippetEllipsis,
-            locale: this.locale,
           });
         }
       }

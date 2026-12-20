@@ -52,11 +52,18 @@ import {
   highlight,
   normalizeFieldConfigs,
   normalizeIdValue,
+  resolveAnalyzer,
   snippet,
-  tokenize,
+  type AnalyzerConfig,
+  type AnalyzerHooks,
+  type AnalyzerOption,
+  type ResolvedAnalyzer,
   type SearchFieldConfig,
   type SearchHit,
   type SearchResult,
+  type SerializedAnalyzerConfig,
+  type TextNormalizer,
+  type TextTokenizer,
 } from './primitives.ts';
 
 export const FTS_SHADOW_TABLE_PREFIX = '_webdb_fts_';
@@ -74,6 +81,9 @@ export interface FtsIndexConfig<T = Record<string, unknown>> {
   k1?: number;
   b?: number;
   locale?: string;
+  analyzer?: AnalyzerOption;
+  normalize?: TextNormalizer;
+  tokenize?: TextTokenizer;
   fuzzy?: boolean;
   prefix?: boolean;
   highlightTag?: string;
@@ -90,6 +100,10 @@ export interface FtsOpenOptions {
   autoSync?: boolean;
   autoOptimizeThreshold?: number;
   blockTargetBytes?: number;
+  locale?: string;
+  analyzer?: AnalyzerOption;
+  normalize?: TextNormalizer;
+  tokenize?: TextTokenizer;
   highlightTag?: string;
   highlightClass?: string;
   snippetLength?: number;
@@ -121,6 +135,7 @@ export interface FtsIndexInfo {
   locale: string;
   fuzzy: boolean;
   prefix?: boolean;
+  analyzer?: SerializedAnalyzerConfig;
 }
 
 export interface FtsIndexStats {
@@ -319,14 +334,14 @@ function findBlockIdsForPrefix(
 function analyzeRowTerms(
   row: Record<string, any>,
   fields: readonly SearchFieldConfig[],
-  locale: string
+  analyzer: ResolvedAnalyzer
 ): { docLen: number; terms: Map<string, number> } {
   const terms = new Map<string, number>();
   let docLen = 0;
   for (let f = 0; f < fields.length; f++) {
     const field = fields[f];
     const w = field.weight ?? 1;
-    const tokens = tokenize(row[field.name], locale);
+    const tokens = analyzer.tokenize(row[field.name]);
     docLen += tokens.length * w;
     for (let i = 0; i < tokens.length; i++) {
       const t = tokens[i];
@@ -495,6 +510,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
   readonly prefix?: boolean;
 
   private idColType?: DataType;
+  private readonly analyzer: ResolvedAnalyzer;
   private readonly highlightTag?: string;
   private readonly highlightClass?: string;
   private readonly snippetLength: number;
@@ -555,9 +571,28 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
     this.fields = normalizeFieldConfigs(meta.config.fields);
     this.k1 = meta.config.k1;
     this.b = meta.config.b;
-    this.locale = meta.config.locale;
     this.fuzzy = meta.config.fuzzy;
     this.prefix = meta.config.prefix;
+
+    const mergedAnalyzer: AnalyzerOption | SerializedAnalyzerConfig | undefined =
+      options?.analyzer ?? meta.config.analyzer;
+    const rawAnalyzerObj =
+      mergedAnalyzer && typeof mergedAnalyzer === 'object'
+        ? (mergedAnalyzer as AnalyzerConfig)
+        : undefined;
+    const effectiveLocale =
+      options?.locale ||
+      (options?.analyzer
+        ? rawAnalyzerObj?.locale ||
+          (options.analyzer === 'arabic' || rawAnalyzerObj?.preset === 'arabic' ? 'ar' : 'en')
+        : rawAnalyzerObj?.locale || meta.config.locale);
+    this.analyzer = resolveAnalyzer({
+      analyzer: mergedAnalyzer,
+      normalize: options?.normalize,
+      tokenize: options?.tokenize,
+      locale: effectiveLocale,
+    });
+    this.locale = this.analyzer.locale;
 
     this.highlightTag = options?.highlightTag;
     this.highlightClass = options?.highlightClass;
@@ -799,7 +834,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
         if (!row) continue;
         const pk = normalizeIdValue(row[this.idField], this.idColType);
         if (pk === null || pk === undefined) continue;
-        const { docLen, terms } = analyzeRowTerms(row, this.fields, this.locale);
+        const { docLen, terms } = analyzeRowTerms(row, this.fields, this.analyzer);
         ops.push({
           op: 'upsert',
           pk,
@@ -842,7 +877,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
         }
 
         if (newPk !== null && newPk !== undefined) {
-          const { docLen, terms } = analyzeRowTerms(newRow, this.fields, this.locale);
+          const { docLen, terms } = analyzeRowTerms(newRow, this.fields, this.analyzer);
           ops.push({
             op: 'upsert',
             pk: newPk,
@@ -1269,6 +1304,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       locale: this.locale,
       fuzzy: this.fuzzy,
       prefix: this.prefix,
+      analyzer: this.analyzer.serialized,
     };
 
     return finalizeSnapshot(
@@ -1341,7 +1377,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
       };
     }
 
-    const queryTokens = tokenize(q, this.locale);
+    const queryTokens = this.analyzer.tokenize(q);
     if (queryTokens.length === 0) {
       return {
         hits: [],
@@ -1651,11 +1687,11 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
           const val = fullRow[f.name];
           if (f.highlight) {
             highlights[f.name] = highlight(val, q, {
+              analyzer: this.analyzer,
               fuzzy: useFuzzy,
               prefix: hlPrefix,
               tag: this.highlightTag,
               className: this.highlightClass,
-              locale: this.locale,
             });
           }
           if (f.snippet) {
@@ -1664,13 +1700,13 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
                 ? (f.snippet.size ?? this.snippetLength)
                 : this.snippetLength;
             snippets[f.name] = snippet(val, q, {
+              analyzer: this.analyzer,
               fuzzy: useFuzzy,
               prefix: hlPrefix,
               size,
               tag: this.highlightTag,
               className: this.highlightClass,
               ellipsis: this.snippetEllipsis,
-              locale: this.locale,
             });
           }
         }
@@ -1732,7 +1768,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
           const pkKey = encodeDocIdKey(pk);
           if (seenPk.has(pkKey)) continue;
           seenPk.add(pkKey);
-          const { docLen, terms } = analyzeRowTerms(row, this.fields, this.locale);
+          const { docLen, terms } = analyzeRowTerms(row, this.fields, this.analyzer);
           liveDocs.push({ pk, pkKey, docLen, terms });
         }
 
@@ -1747,6 +1783,7 @@ export class FtsIndex<T extends Record<string, unknown> = Record<string, unknown
           locale: this.locale,
           fuzzy: this.fuzzy,
           prefix: this.prefix,
+          analyzer: this.analyzer.serialized,
         };
         builtSchemaVersion = tx.getSyncState().schemaVersion;
         builtSnapshot = buildSnapshotFromCorpus(
@@ -1862,6 +1899,10 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
         autoSync: config.autoSync,
         autoOptimizeThreshold: config.autoOptimizeThreshold,
         blockTargetBytes: config.blockTargetBytes,
+        locale: config.locale,
+        analyzer: config.analyzer,
+        normalize: config.normalize,
+        tokenize: config.tokenize,
         highlightTag: config.highlightTag,
         highlightClass: config.highlightClass,
         snippetLength: config.snippetLength,
@@ -1883,6 +1924,13 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
     }
   }
 
+  const analyzer = resolveAnalyzer({
+    analyzer: config.analyzer,
+    normalize: config.normalize,
+    tokenize: config.tokenize,
+    locale: config.locale,
+  });
+
   const metaConfig: FtsMetaConfig = {
     name: config.name,
     table: tableMeta.name,
@@ -1891,9 +1939,10 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
     fields,
     k1: config.k1 ?? 1.2,
     b: config.b ?? 0.75,
-    locale: config.locale ?? 'en',
+    locale: analyzer.locale,
     fuzzy: config.fuzzy ?? false,
     prefix: config.prefix,
+    analyzer: analyzer.serialized,
   };
   const blockTargetBytes = config.blockTargetBytes ?? DEFAULT_BLOCK_TARGET_BYTES;
   const selectCols = Array.from(new Set([idField, ...fields.map((f) => f.name)]));
@@ -1910,7 +1959,7 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
       const pkKey = encodeDocIdKey(pk);
       if (seenPk.has(pkKey)) continue;
       seenPk.add(pkKey);
-      const { docLen, terms } = analyzeRowTerms(row, fields, metaConfig.locale);
+      const { docLen, terms } = analyzeRowTerms(row, fields, analyzer);
       liveDocs.push({ pk, pkKey, docLen, terms });
     }
 
@@ -1950,6 +1999,10 @@ export async function createFtsIndex<T extends Record<string, unknown> = Record<
     autoSync: config.autoSync,
     autoOptimizeThreshold: config.autoOptimizeThreshold,
     blockTargetBytes,
+    locale: analyzer.locale,
+    analyzer: config.analyzer,
+    normalize: config.normalize,
+    tokenize: config.tokenize,
     highlightTag: config.highlightTag,
     highlightClass: config.highlightClass,
     snippetLength: config.snippetLength,
@@ -2045,6 +2098,7 @@ export async function listFtsIndexes(db: WebDB): Promise<FtsIndexInfo[]> {
         locale: meta.config.locale,
         fuzzy: meta.config.fuzzy,
         prefix: meta.config.prefix,
+        analyzer: meta.config.analyzer,
       });
     } catch {
       // Skip malformed non-WFTS tables sharing prefix

@@ -37,41 +37,161 @@ export interface SearchResult<T = Record<string, unknown>> {
 }
 
 // ============================================================================
-// 2. Text Normalization, Tokenization & Distance Primitives
+// 2. Text Normalization, Arabic Folding, Analyzer Pipeline & Distance
 // ============================================================================
 
 /**
- * Normalizes a text by trimming, lowercasing, and stripping Unicode diacritics/accents
- * (e.g. "Café" -> "cafe", "München" -> "munchen").
+ * Normalizes a text by decomposing (NFD), stripping all Unicode non-spacing
+ * combining marks (`\p{Mn}` — covering Latin accents, Arabic harakat, NFD hamzas,
+ * Hebrew niqqud, etc.), recomposing (NFC), lowercasing, and trimming.
  */
 export function normalizeText(value: unknown): string {
   if (value === null || value === undefined) return '';
   return String(value)
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\p{Mn}/gu, '')
+    .normalize('NFC')
     .toLowerCase()
     .trim();
 }
 
-let cachedSegmenter: any = null;
-let cachedLocale = '';
+export interface ArabicNormalizeOptions {
+  /** Strip tatweel/kashida elongation (`ـ`, `\u0640`). Defaults to true. */
+  stripTatweel?: boolean;
+  /** Fold Alif variants (`ٱ`, `آ`, `أ`, `إ`) to bare Alif (`ا`). Defaults to true. */
+  foldAlef?: boolean;
+  /** Fold Ta Marbuta (`ة`) to Ha (`ه`). Defaults to true. */
+  foldTaMarbuta?: boolean;
+  /** Fold Alef Maksura (`ى`) to Ya (`ي`). Defaults to true. */
+  foldAlefMaksura?: boolean;
+  /** Fold Persian variants (`ک`/`ی`) to Arabic (`ك`/`ي`). Defaults to true. */
+  foldPersianVariants?: boolean;
+}
 
 /**
- * Splits text into normalized, word-like tokens. Uses the browser's native
- * `Intl.Segmenter` where available, with a resilient Unicode regex fallback.
+ * Normalizes Arabic (and multilingual) text by stripping all Unicode combining
+ * marks (harakat/tashkeel and NFD-decomposed hamzas), plus configurable Arabic
+ * orthographic folding for tatweel, Alif variants, Ta Marbuta, Alef Maksura,
+ * and Persian Kaf/Ya.
  */
-export function tokenize(value: unknown, locale: string = 'en'): string[] {
-  const norm = normalizeText(value);
+export function normalizeArabic(
+  value: unknown,
+  options?: ArabicNormalizeOptions
+): string {
+  if (value === null || value === undefined) return '';
+  let out =
+    options?.foldAlef === false
+      ? String(value)
+          .normalize('NFD')
+          .replace(/\u0627[\u0653\u0654\u0655]|\p{Mn}/gu, (m) => (m.length > 1 ? m : ''))
+          .normalize('NFC')
+          .toLowerCase()
+          .trim()
+      : normalizeText(value);
+  if (!out) return '';
+
+  if (options?.stripTatweel !== false) {
+    out = out.replace(/\u0640/g, '');
+  }
+  if (options?.foldAlef !== false) {
+    out = out.replace(/[\u0671\u0622\u0623\u0625]/g, '\u0627');
+  }
+  if (options?.foldTaMarbuta !== false) {
+    out = out.replace(/\u0629/g, '\u0647');
+  }
+  if (options?.foldAlefMaksura !== false) {
+    out = out.replace(/\u0649/g, '\u064A');
+  }
+  if (options?.foldPersianVariants !== false) {
+    out = out.replace(/\u06A9/g, '\u0643').replace(/\u06CC/g, '\u064A');
+  }
+
+  return out.trim();
+}
+
+export const ARABIC_STOP_WORDS: readonly string[] = Object.freeze([
+  'في', 'من', 'إلى', 'على', 'عن', 'مع', 'أو', 'ثم', 'بل', 'لا', 'لم', 'لن',
+  'ما', 'أن', 'إن', 'إذا', 'كان', 'كانت', 'يكون', 'تكون', 'هذا', 'هذه', 'هؤلاء',
+  'ذلك', 'تلك', 'أولئك', 'الذي', 'التي', 'الذين', 'اللذان', 'اللتان', 'اللواتي',
+  'هو', 'هي', 'هم', 'هن', 'أنت', 'أنتم', 'أنتن', 'نحن', 'أنا', 'كل', 'بعض',
+  'غير', 'بين', 'عند', 'قد', 'لقد', 'حيث', 'حتى', 'كما', 'لكن', 'لأنه', 'لأنها',
+]);
+
+export const ENGLISH_STOP_WORDS: readonly string[] = Object.freeze([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'but', 'by', 'for', 'from',
+  'has', 'have', 'he', 'in', 'is', 'it', 'its', 'of', 'on', 'or', 'she',
+  'that', 'the', 'their', 'they', 'this', 'to', 'was', 'were', 'will', 'with',
+]);
+
+export type TextNormalizer = (text: string) => string;
+export type TextTokenizer = (text: string, locale?: string) => string[];
+export type AnalyzerPreset = 'default' | 'arabic';
+
+export interface AnalyzerConfig {
+  /** Built-in normalization preset. Defaults to `'default'`. */
+  preset?: AnalyzerPreset;
+  /** Locale forwarded to `Intl.Segmenter` when using default tokenization. */
+  locale?: string;
+  /** Options applied when `preset === 'arabic'`. */
+  arabic?: ArabicNormalizeOptions;
+  /** Stop-word filtering (`true` uses the preset list; array/Set supplies custom words). */
+  stopWords?: boolean | readonly string[] | ReadonlySet<string>;
+  /** Custom normalization function (overrides preset normalizer). */
+  normalize?: TextNormalizer;
+  /** Custom tokenizer function (overrides `Intl.Segmenter` default). */
+  tokenize?: TextTokenizer;
+}
+
+export type AnalyzerOption = AnalyzerPreset | AnalyzerConfig;
+
+export interface AnalyzerHooks {
+  analyzer?: AnalyzerOption | SerializedAnalyzerConfig | ResolvedAnalyzer;
+  normalize?: TextNormalizer;
+  tokenize?: TextTokenizer;
+  locale?: string;
+}
+
+export interface SerializedAnalyzerConfig {
+  preset?: AnalyzerPreset;
+  arabic?: ArabicNormalizeOptions;
+  stopWords?: boolean | string[];
+  custom?: boolean;
+}
+
+export interface ResolvedAnalyzer {
+  preset: AnalyzerPreset;
+  locale: string;
+  hasCustomNormalize: boolean;
+  hasCustomTokenize: boolean;
+  normalize: (value: unknown) => string;
+  tokenize: (value: unknown) => string[];
+  isStopWord: (normalizedToken: string) => boolean;
+  serialized: SerializedAnalyzerConfig;
+}
+
+const RESOLVED_ANALYZER_BRAND = Symbol('ResolvedAnalyzer');
+
+const WORD_RE = /[\p{L}\p{N}](?:[\p{L}\p{N}\p{Mn}\p{Mc}]|[\u200C\u200D](?=[\p{L}\p{N}]))*/gu;
+
+const MAX_SEGMENTER_CACHE = 16;
+const segmenterCache = new Map<string, any>();
+
+function defaultTokenizeNormalized(norm: string, locale: string): string[] {
   if (!norm) return [];
 
   if (typeof Intl !== 'undefined' && (Intl as any).Segmenter) {
     try {
-      if (!cachedSegmenter || cachedLocale !== locale) {
-        cachedSegmenter = new (Intl as any).Segmenter(locale, { granularity: 'word' });
-        cachedLocale = locale;
+      let segmenter = segmenterCache.get(locale);
+      if (!segmenter) {
+        segmenter = new (Intl as any).Segmenter(locale, { granularity: 'word' });
+        if (segmenterCache.size >= MAX_SEGMENTER_CACHE) {
+          const oldest = segmenterCache.keys().next().value;
+          if (oldest !== undefined) segmenterCache.delete(oldest);
+        }
+        segmenterCache.set(locale, segmenter);
       }
       const tokens: string[] = [];
-      for (const seg of cachedSegmenter.segment(norm)) {
+      for (const seg of segmenter.segment(norm)) {
         if (seg.isWordLike) {
           const w = seg.segment.trim();
           if (w) tokens.push(w);
@@ -83,8 +203,223 @@ export function tokenize(value: unknown, locale: string = 'en'): string[] {
     }
   }
 
-  // Unicode letter & number word matching fallback
-  return norm.match(/[\p{L}\p{N}]+/gu) ?? [];
+  return norm.match(WORD_RE) ?? [];
+}
+
+function isResolvedAnalyzer(val: unknown): val is ResolvedAnalyzer {
+  return Boolean(val && typeof val === 'object' && (val as any)[RESOLVED_ANALYZER_BRAND] === true);
+}
+
+/**
+ * Resolves a pluggable analyzer pipeline from preset, stop-word config, and/or
+ * custom `normalize` / `tokenize` hooks.
+ */
+export function resolveAnalyzer(options?: AnalyzerHooks): ResolvedAnalyzer {
+  const rawAnalyzer = options?.analyzer;
+
+  if (
+    isResolvedAnalyzer(rawAnalyzer) &&
+    !options?.normalize &&
+    !options?.tokenize &&
+    !options?.locale
+  ) {
+    return rawAnalyzer;
+  }
+
+  const isPresetStr = typeof rawAnalyzer === 'string';
+  const cfgObj: Partial<AnalyzerConfig> =
+    rawAnalyzer && typeof rawAnalyzer === 'object' && !isResolvedAnalyzer(rawAnalyzer)
+      ? (rawAnalyzer as AnalyzerConfig)
+      : {};
+
+  const preset: AnalyzerPreset = isResolvedAnalyzer(rawAnalyzer)
+    ? rawAnalyzer.preset
+    : isPresetStr
+      ? rawAnalyzer === 'arabic'
+        ? 'arabic'
+        : 'default'
+      : cfgObj.preset === 'arabic'
+        ? 'arabic'
+        : 'default';
+
+  const locale =
+    options?.locale ||
+    cfgObj.locale ||
+    (isResolvedAnalyzer(rawAnalyzer) ? rawAnalyzer.locale : '') ||
+    (preset === 'arabic' ? 'ar' : 'en');
+  const arabicOpts = cfgObj.arabic;
+
+  const customNormFn =
+    options?.normalize ??
+    cfgObj.normalize ??
+    (isResolvedAnalyzer(rawAnalyzer) && rawAnalyzer.hasCustomNormalize
+      ? rawAnalyzer.normalize
+      : undefined);
+  const customTokFn =
+    options?.tokenize ??
+    cfgObj.tokenize ??
+    (isResolvedAnalyzer(rawAnalyzer) && rawAnalyzer.hasCustomTokenize
+      ? rawAnalyzer.tokenize
+      : undefined);
+  const hasCustomNormalize = typeof customNormFn === 'function';
+  const hasCustomTokenize = typeof customTokFn === 'function';
+
+  const normFn = (value: unknown): string => {
+    if (value === null || value === undefined) return '';
+    const str = String(value);
+    if (hasCustomNormalize) {
+      const res = customNormFn!(str);
+      return res === null || res === undefined ? '' : String(res);
+    }
+    return preset === 'arabic' ? normalizeArabic(str, arabicOpts) : normalizeText(str);
+  };
+
+  let stopSet: Set<string> | null = null;
+  let serializedStopWords: boolean | string[] | undefined;
+  const rawStop = cfgObj.stopWords;
+  if (rawStop === true) {
+    const baseList = preset === 'arabic' ? ARABIC_STOP_WORDS : ENGLISH_STOP_WORDS;
+    stopSet = new Set<string>();
+    for (let i = 0; i < baseList.length; i++) {
+      const w = normFn(baseList[i]).trim();
+      if (w) stopSet.add(w);
+    }
+    serializedStopWords = true;
+  } else if (
+    rawStop &&
+    typeof rawStop === 'object' &&
+    typeof (rawStop as any)[Symbol.iterator] === 'function'
+  ) {
+    const list: string[] = [];
+    const candidateSet = new Set<string>();
+    for (const entry of rawStop as Iterable<unknown>) {
+      if (typeof entry !== 'string') continue;
+      list.push(entry);
+      const w = normFn(entry).trim();
+      if (w) candidateSet.add(w);
+    }
+    if (list.length > 0) {
+      stopSet = candidateSet;
+      serializedStopWords = list;
+    }
+  }
+
+  const isStopWordFn: (normalizedToken: string) => boolean =
+    isResolvedAnalyzer(rawAnalyzer) && !stopSet
+      ? rawAnalyzer.isStopWord
+      : (normalizedToken: string) => (stopSet ? stopSet.has(normalizedToken.trim()) : false);
+
+  const tokFn = (value: unknown): string[] => {
+    const norm = normFn(value);
+    if (!norm) return [];
+    const rawTokens = hasCustomTokenize
+      ? customTokFn!(norm, locale)
+      : defaultTokenizeNormalized(norm, locale);
+    if (!Array.isArray(rawTokens) || rawTokens.length === 0) return [];
+
+    const out: string[] = [];
+    for (let i = 0; i < rawTokens.length; i++) {
+      const item = rawTokens[i];
+      if (typeof item !== 'string') continue;
+      const t = item.trim();
+      if (!t) continue;
+      if (isStopWordFn(t)) continue;
+      out.push(t);
+    }
+    return out;
+  };
+
+  const serialized: SerializedAnalyzerConfig = isResolvedAnalyzer(rawAnalyzer) && !hasCustomNormalize && !hasCustomTokenize
+    ? { ...rawAnalyzer.serialized }
+    : {
+        preset,
+        ...(preset === 'arabic' && arabicOpts ? { arabic: { ...arabicOpts } } : {}),
+        ...(serializedStopWords !== undefined ? { stopWords: serializedStopWords } : {}),
+        ...(hasCustomNormalize || hasCustomTokenize ? { custom: true } : {}),
+      };
+
+  const resolved: ResolvedAnalyzer = {
+    preset,
+    locale,
+    hasCustomNormalize,
+    hasCustomTokenize,
+    normalize: normFn,
+    tokenize: tokFn,
+    isStopWord: isStopWordFn,
+    serialized,
+  };
+  (resolved as any)[RESOLVED_ANALYZER_BRAND] = true;
+  return resolved;
+}
+
+/**
+ * Convenience builder wrapping `resolveAnalyzer`.
+ */
+export function createAnalyzer(config?: AnalyzerOption): ResolvedAnalyzer {
+  return resolveAnalyzer(config ? { analyzer: config } : undefined);
+}
+
+/**
+ * Returns true if any non-default analyzer preset, locale, stop-word list, or custom hook is configured.
+ */
+export function hasCustomAnalyzerOptions(options?: AnalyzerHooks): boolean {
+  if (!options) return false;
+  if (typeof options.normalize === 'function' || typeof options.tokenize === 'function') {
+    return true;
+  }
+  if (options.locale) return true;
+  const a = options.analyzer;
+  if (!a) return false;
+  if (typeof a === 'string') return a === 'arabic';
+  if (isResolvedAnalyzer(a)) {
+    return Boolean(
+      a.preset !== 'default' ||
+        a.hasCustomNormalize ||
+        a.hasCustomTokenize ||
+        a.serialized.arabic ||
+        a.serialized.stopWords
+    );
+  }
+  const cfg = a as AnalyzerConfig;
+  let hasStop = false;
+  if (cfg.stopWords === true) {
+    hasStop = true;
+  } else if (
+    cfg.stopWords &&
+    typeof cfg.stopWords === 'object' &&
+    typeof (cfg.stopWords as any)[Symbol.iterator] === 'function'
+  ) {
+    if (Array.isArray(cfg.stopWords)) {
+      hasStop = cfg.stopWords.length > 0;
+    } else if (cfg.stopWords instanceof Set) {
+      hasStop = cfg.stopWords.size > 0;
+    }
+  }
+  return Boolean(
+    (cfg.preset && cfg.preset !== 'default') ||
+      cfg.locale ||
+      cfg.arabic ||
+      hasStop ||
+      typeof cfg.normalize === 'function' ||
+      typeof cfg.tokenize === 'function'
+  );
+}
+
+/**
+ * Splits text into normalized, word-like tokens. Uses the browser's native
+ * `Intl.Segmenter` where available, with a resilient Unicode regex fallback.
+ * Accepts either a locale string (backwards-compatible) or analyzer hooks.
+ */
+export function tokenize(
+  value: unknown,
+  localeOrOptions: string | AnalyzerHooks = 'en'
+): string[] {
+  if (typeof localeOrOptions === 'string') {
+    const norm = normalizeText(value);
+    if (!norm) return [];
+    return defaultTokenizeNormalized(norm, localeOrOptions);
+  }
+  return resolveAnalyzer(localeOrOptions).tokenize(value);
 }
 
 /**
@@ -97,13 +432,10 @@ const MAX_NGRAM_SIZE = 64;
 export function ngrams(
   value: unknown,
   n: number = 3,
-  options?: { pad?: boolean; locale?: string }
+  options?: { pad?: boolean } & AnalyzerHooks
 ): string[] {
   if (!Number.isInteger(n) || n <= 0 || n > MAX_NGRAM_SIZE) return [];
-  const norm = normalizeText(value);
-  if (!norm) return [];
-
-  const tokens = tokenize(norm, options?.locale);
+  const tokens = resolveAnalyzer(options).tokenize(value);
   const result: string[] = [];
 
   for (const token of tokens) {
@@ -132,10 +464,10 @@ export function ngrams(
 export function wordNgrams(
   value: unknown,
   n: number = 2,
-  options?: { locale?: string }
+  options?: AnalyzerHooks
 ): string[] {
   if (!Number.isInteger(n) || n <= 0 || n > MAX_NGRAM_SIZE) return [];
-  const tokens = tokenize(value, options?.locale);
+  const tokens = resolveAnalyzer(options).tokenize(value);
   if (tokens.length < n) return tokens.length > 0 ? [tokens.join(' ')] : [];
 
   const result: string[] = [];
@@ -154,7 +486,7 @@ export function ngramSimilarity(
   a: string,
   b: string,
   n: number = 3,
-  options?: { pad?: boolean }
+  options?: { pad?: boolean } & AnalyzerHooks
 ): number {
   if (a === b) return 1.0;
   if (!a || !b) return 0.0;
@@ -384,12 +716,12 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export interface HighlightOptions extends MatchOptions {
+export interface HighlightOptions extends MatchOptions, AnalyzerHooks {
   /** HTML tag used for matches. Defaults to 'mark'. */
   tag?: string;
   /** Optional CSS class applied to the tag. */
   className?: string;
-  /** Locale for tokenization. Defaults to 'en'. */
+  /** Locale for tokenization. Defaults to 'en' (or 'ar' for arabic preset). */
   locale?: string;
 }
 
@@ -421,7 +753,24 @@ function sanitizeHighlightTag(tag?: string): string {
   return 'mark';
 }
 
-const WORD_RE = /[\p{L}\p{N}]+/gu;
+function wordMatchesTokens(
+  word: string,
+  tokens: readonly string[],
+  active: ResolvedAnalyzer,
+  options?: MatchOptions
+): boolean {
+  const normWord = active.normalize(word);
+  if (!active.isStopWord(normWord)) {
+    if (tokens.some((tok) => matchWord(normWord, tok, options) > 0)) {
+      return true;
+    }
+  }
+  if (active.hasCustomTokenize) {
+    const wordTokens = active.tokenize(word);
+    return wordTokens.some((wt) => tokens.some((tok) => matchWord(wt, tok, options) > 0));
+  }
+  return false;
+}
 
 /**
  * Wraps all words in text that match the search query with HTML highlight tags.
@@ -435,7 +784,8 @@ export function highlight(
   const source = String(text ?? '');
   if (!source) return '';
 
-  const tokens = tokenize(query, options?.locale);
+  const active = resolveAnalyzer(options);
+  const tokens = active.tokenize(query);
   if (tokens.length === 0) {
     return escapeHtml(source);
   }
@@ -452,9 +802,7 @@ export function highlight(
   for (const m of source.matchAll(WORD_RE)) {
     const start = m.index ?? 0;
     const word = m[0];
-    const normWord = normalizeText(word);
-
-    const isMatch = tokens.some((tok) => matchWord(normWord, tok, options) > 0);
+    const isMatch = wordMatchesTokens(word, tokens, active, options);
 
     out += escapeHtml(source.slice(last, start));
     if (isMatch) {
@@ -489,7 +837,8 @@ export function snippet(
 
   const size = Math.max(0, options?.size ?? 140);
   const ellipsis = escapeHtml(options?.ellipsis ?? '…');
-  const tokens = tokenize(query, options?.locale);
+  const active = resolveAnalyzer(options);
+  const tokens = active.tokenize(query);
 
   if (tokens.length === 0) {
     if (source.length <= size) {
@@ -504,8 +853,7 @@ export function snippet(
 
   for (const m of source.matchAll(WORD_RE)) {
     const word = m[0];
-    const normWord = normalizeText(word);
-    if (tokens.some((tok) => matchWord(normWord, tok, options) > 0)) {
+    if (wordMatchesTokens(word, tokens, active, options)) {
       firstMatchIndex = m.index ?? 0;
       firstMatchLength = word.length;
       break;
@@ -538,7 +886,7 @@ export function snippet(
   }
 
   const excerpt = source.slice(start, end).trim();
-  const highlighted = highlight(excerpt, query, options);
+  const highlighted = highlight(excerpt, query, { ...options, analyzer: active });
   const prefix = start > 0 ? ellipsis : '';
   const suffix = end < source.length ? ellipsis : '';
 
@@ -554,7 +902,7 @@ export function wordCount(text: unknown): number {
 // 4. Multi-Field Relevance Scoring
 // ============================================================================
 
-export interface ScoreOptions extends MatchOptions {
+export interface ScoreOptions extends MatchOptions, AnalyzerHooks {
   /** If true, every query token must match in at least one field. Defaults to true. */
   matchAll?: boolean;
   locale?: string;
@@ -570,11 +918,12 @@ export function scoreRow(
   query: unknown,
   options?: ScoreOptions
 ): number {
-  const tokens = tokenize(query, options?.locale);
+  const active = resolveAnalyzer(options);
+  const tokens = active.tokenize(query);
   if (tokens.length === 0) return 0;
 
   const matchAll = options?.matchAll !== false;
-  const fieldTokenLists = fieldValues.map((v) => tokenize(v, options?.locale));
+  const fieldTokenLists = fieldValues.map((v) => active.tokenize(v));
 
   let totalScore = 0;
   for (const token of tokens) {

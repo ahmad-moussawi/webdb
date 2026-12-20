@@ -275,8 +275,13 @@ Zero-dependency browser-native full-text and typo-tolerant search extension powe
 | **`wordNgrams`** | `wordNgrams(val: unknown, n = 2, options?): string[]` | Splits text into word-level n-grams (e.g. bigrams) for phrase searching. |
 | **`ngramSimilarity`** | `ngramSimilarity(a, b, n = 3, options?): number` | Computes Sørensen-Dice similarity coefficient (0.0 to 1.0) over character n-grams. |
 | **`ngramSimilarityExpr`** | `ngramSimilarityExpr(field, query, n = 3): ExpressionBuilder` | QueryBuilder expression computing n-gram similarity in `.select()` or `.where()`. |
-| **`normalizeText`** | `normalizeText(val: unknown): string` | Strips diacritics/accents and lowercases text. |
-| **`tokenize`** | `tokenize(val: unknown, locale?: string): string[]` | Word tokenization using native `Intl.Segmenter`. |
+| **`normalizeText`** | `normalizeText(val: unknown): string` | Decomposes (NFD), strips all Unicode combining marks (`\p{Mn}`), recomposes (NFC), lowercases, and trims text across Latin, Arabic, Hebrew, and other scripts. |
+| **`normalizeArabic`** | `normalizeArabic(val: unknown, options?): string` | Strips harakat/hamzas and applies configurable Arabic folding for tatweel, Alif variants, Ta Marbuta (`ة`/`ه`), Alef Maksura (`ى`/`ي`), and Persian Kaf/Ya. |
+| **`ARABIC_STOP_WORDS`** | `readonly string[]` | Built-in canonical Arabic stop-word list (automatically normalized by the active analyzer). |
+| **`ENGLISH_STOP_WORDS`** | `readonly string[]` | Built-in English stop-word list. |
+| **`createAnalyzer`** | `createAnalyzer(config?): ResolvedAnalyzer` | Builds a reusable analyzer pipeline from a preset (`'default' \| 'arabic'`), stop-word list, or custom `normalize` / `tokenize` hooks. |
+| **`resolveAnalyzer`** | `resolveAnalyzer(hooks?): ResolvedAnalyzer` | Resolves analyzer hooks consistently across `tokenize`, `highlight`, `snippet`, `scoreRow`, `BM25Index`, `FtsIndex`, and `SearchIndex`. |
+| **`tokenize`** | `tokenize(val: unknown, localeOrOptions?: string \| AnalyzerHooks): string[]` | Word tokenization using native `Intl.Segmenter` with optional locale or analyzer hooks. |
 | **`damerauLevenshtein`** | `damerauLevenshtein(a, b, maxDistance?): number` | Optimal string alignment edit distance accounting for adjacent transpositions. |
 | **`highlight`** | `highlight(text, query, options?): string` | Pure HTML highlighting function. |
 | **`snippet`** | `snippet(text, query, options?): string` | Pure contextual excerpt function. |

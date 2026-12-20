@@ -5,7 +5,7 @@
  */
 
 import type { DataType, DbValue } from '@ahmadmoussawi/webdb';
-import type { SearchFieldConfig } from './primitives.ts';
+import type { SearchFieldConfig, SerializedAnalyzerConfig } from './primitives.ts';
 
 export const FTS_MAGIC = [0x57, 0x46, 0x54, 0x53] as const; // "WFTS"
 export const FTS_FORMAT_VERSION = 1;
@@ -40,6 +40,7 @@ export interface FtsMetaConfig {
   locale: string;
   fuzzy: boolean;
   prefix?: boolean;
+  analyzer?: SerializedAnalyzerConfig;
 }
 
 export interface FtsMetaRecord {

@@ -149,7 +149,7 @@ Calling `registerFuzzySearch(db)` registers the following UDFs into WebDB's quer
 | :--- | :--- | :--- | :--- |
 | **`fuzzy(col, query, [fuzzy=1], [prefix=1])`** | `INT32` (1 or 0) | **Boolean Filtering**: Check whether a text column matches any token in the search query with optional typo tolerance and prefix matching. | `"fuzzy(title, 'databse') = 1"` |
 | **`fuzzy_score(col, query, [weight=1], [fuzzy=1], [prefix=1])`** | `FLOAT64` | **Single-Field Ranking**: Compute a weighted relevance score for a single column. Exact matches score highest (3), followed by prefix matches (2) and typos (1). | `"fuzzy_score(name, 'alex', 10) as rank"` |
-| **`search_score(query, configJson, ...cols)`** | `FLOAT64` | **Multi-Field Weighted Ranking**: Compute an aggregate relevance score across multiple columns using a JSON configuration specifying field weights. | `"search_score('engine', '{\"fields\":[{\"name\":\"title\",\"weight\":10}]}', title, body)"` |
+| **`search_score(query, configJson, ...cols)`** | `FLOAT64` | **Multi-Field Weighted Ranking**: Compute an aggregate relevance score across multiple columns using a JSON configuration specifying field weights. | `"search_score('engine', '{\"weights\":[10,1]}', title, body)"` |
 | **`bm25_score(query, configJson, ...cols)`** | `FLOAT64` | **Document Search**: Probabilistic BM25 ranking across multiple columns for long-form articles, documentation, or notes. | `"bm25_score('database', '{}', title, body)"` |
 | **`ngram_similarity(col, query, [n=3])`** | `FLOAT64` (0.0–1.0) | **Substring & Code Matching**: Calculate character n-gram overlap (Sørensen-Dice) for fuzzy substring searches, SKUs, or CJK text. | `"ngram_similarity(sku, 'A1B2') > 0.6"` |
 
@@ -157,10 +157,10 @@ Calling `registerFuzzySearch(db)` registers the following UDFs into WebDB's quer
 
 | Function & Signature | Return Type | When to Use | Example Expression |
 | :--- | :--- | :--- | :--- |
-| **`highlight(text, query, [fuzzy=1], [prefix=1], [tag='mark'], [class=''])`** | `TEXT` (HTML) | **Hit Highlighting**: Wraps matched or typo-matched words with `<mark>` tags (or custom HTML tags/classes) for UI display. | `"highlight(title, 'sql') as highlighted_title"` |
-| **`snippet(text, query, [fuzzy=1], [prefix=1], [size=140], [tag='mark'], ...)`** | `TEXT` (HTML) | **Contextual Snippets**: Extracts a bounded character window (default 140 chars) around the first match with an ellipsis (`…`). | `"snippet(body, 'index', 1, 1, 120) as snippet_html"` |
+| **`highlight(text, query, [fuzzy=1], [prefix=1], [tag='mark'], [class=''], [analyzerKey=''])`** | `TEXT` (HTML) | **Hit Highlighting**: Wraps matched or typo-matched words with `<mark>` tags (or custom HTML tags/classes) for UI display. | `"highlight(title, 'sql') as highlighted_title"` |
+| **`snippet(text, query, [fuzzy=1], [prefix=1], [size=140], [tag='mark'], [class=''], [ellipsis='…'], [analyzerKey=''])`** | `TEXT` (HTML) | **Contextual Snippets**: Extracts a bounded character window (default 140 chars) around the first match with an ellipsis (`…`). | `"snippet(body, 'index', 1, 1, 120) as snippet_html"` |
 | **`word_count(text)`** | `INT32` | **Text Metrics**: Counts the number of words in a text column (useful for article length or reading time). | `"word_count(content) as total_words"` |
-| **`normalize_text(text)`** | `TEXT` | **Text Cleaning**: Strips diacritics/accents (`Café` $\rightarrow$ `cafe`) and lowercases text for uniform comparisons. | `"normalize_text(city) = 'munchen'"` |
+| **`normalize_text(text)`** | `TEXT` | **Text Cleaning**: Strips all Unicode combining marks (`\p{Mn}` — Latin accents, Arabic harakat, Hebrew niqqud, etc.), recomposes to NFC, and lowercases text. | `"normalize_text(city) = 'munchen'"` |
 
 ---
 
@@ -412,6 +412,60 @@ const results = searchInMemory(items, 'setings', {
 
 console.log(results.hits[0].highlights.title); // "Open <mark>Settings</mark>"
 ```
+
+---
+
+## Unicode Normalization, Arabic Folding & Custom Analyzers
+
+`normalizeText()` decomposes strings with NFD, strips all Unicode non-spacing combining marks (`\p{Mn}` — covering Latin accents, Arabic *harakat* and NFD-decomposed hamzas, Hebrew *niqqud*, Devanagari marks, etc.), recomposes with NFC (preserving Hangul/CJK), and lowercases. Highlighting and snippets keep original diacritics intact inside `<mark>...</mark>`.
+
+### Arabic Preset & Stop Words
+
+Pass `analyzer: 'arabic'` (or `{ preset: 'arabic', stopWords: true, arabic: { ... } }`) to `SearchIndex`, `BM25Index`, `createFtsIndex`, `searchInMemory`, `highlight`, or `snippet` to enable configurable folding for tatweel (`ـ`), Alif variants (`ٱ آ أ إ`), Ta Marbuta (`ة`/`ه`), Alef Maksura (`ى`/`ي`), and Persian `ک`/`ی`:
+
+```ts
+import { createFtsIndex, normalizeArabic } from '@ahmadmoussawi/webdb/search';
+
+normalizeArabic('المناجاة الشعبانية في رمضــــان'); // "المناجاه الشعبانيه في رمضان"
+
+// Built-in preset and stop-word config are serialized in ROW_ID_META inside .webdb snapshots,
+// so read-only openFtsIndex(roDb, 'library_ar') works with zero client configuration.
+const fts = await createFtsIndex(db, {
+  name: 'library_ar',
+  table: 'articles',
+  fields: [
+    { name: 'title', weight: 5, highlight: true },
+    { name: 'body', weight: 1, snippet: true },
+  ],
+  analyzer: {
+    preset: 'arabic',
+    stopWords: true,
+    arabic: {
+      stripTatweel: true,
+      foldAlef: true,
+      foldTaMarbuta: true,
+      foldAlefMaksura: true,
+      foldPersianVariants: true,
+    },
+  },
+});
+```
+
+### Custom `normalize` & `tokenize` Hooks
+
+Provide custom `normalize` / `tokenize` functions for stemming, domain-specific folding, or custom word boundaries across `SearchIndex`, `BM25Index`, `FtsIndex`, `searchInMemory`, `highlight`, and `snippet`:
+
+```ts
+const searchIndex = createSearchIndex(db, {
+  table: 'articles',
+  fields: [{ name: 'title', highlight: true }, 'body'],
+  normalize: (text) => text.toLowerCase().replace(/[^a-z0-9\s]/g, '').trim(),
+  tokenize: (text) =>
+    text.split(/\s+/).filter(Boolean).map((w) => (w.length > 4 && w.endsWith('ing') ? w.slice(0, -3) : w)),
+});
+```
+
+> When using `FtsIndex` with custom JS `normalize` / `tokenize` functions (which cannot be serialized into `.webdb` binary metadata), pass the same hooks to `openFtsIndex(roDb, name, { normalize, tokenize })`.
 
 ---
 
