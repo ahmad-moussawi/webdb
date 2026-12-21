@@ -623,6 +623,24 @@ int32_t vm_ensure_reg_materialized(uint32_t ctx_off, uint32_t reg_off, uint32_t 
   return vm_load_overflow_column(ctx_off, reg_off, col_type, first_pid, total_len, instr_pc);
 }
 
+int32_t vm_ensure_reg_range_materialized(uint32_t ctx_off, uint32_t start_reg, uint32_t count, uint32_t instr_pc) {
+  for (uint32_t i = 0; i < count; i++) {
+    int32_t status = vm_ensure_reg_materialized(ctx_off, vm_reg_off(ctx_off, start_reg + i), instr_pc);
+    if (status != VM_STATUS_RUNNING) {
+      return status;
+    }
+  }
+  return VM_STATUS_RUNNING;
+}
+
+int32_t vm_ensure_reg_pair_materialized(uint32_t ctx_off, uint32_t off_a, uint32_t off_b, uint32_t instr_pc) {
+  int32_t mat_a = vm_ensure_reg_materialized(ctx_off, off_a, instr_pc);
+  if (mat_a != VM_STATUS_RUNNING) {
+    return mat_a;
+  }
+  return vm_ensure_reg_materialized(ctx_off, off_b, instr_pc);
+}
+
 void vm_reg_copy(uint32_t dst_reg_off, uint32_t src_reg_off) {
   if (dst_reg_off == src_reg_off) 
     return;

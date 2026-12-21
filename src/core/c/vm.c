@@ -5,7 +5,7 @@
 
 #include "vm.h"
 #include "vm_helpers.h"
-#include "page.h"
+#include "vm_cursor.h"
 
 int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint32_t arena_base) {
   uint32_t MAX_CYCLES = 10000000;
@@ -55,147 +55,8 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           break;
         }
       case OP_REWIND:
-{
-          if (pc + 3 > code_len) {
-            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cursor_idx = load_u8((const void *)(uintptr_t)(code_off + pc));
-          uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
-          pc += 3;
-          if (cursor_idx >= 16 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          uint32_t page_id = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID));
-          if (vm_ensure_resident(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, cur_off, page_id, instr_pc) != VM_STATUS_RUNNING) {
-            return VM_STATUS_PAGE_FAULT;
-          }
-          uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, page_id);
-          if (page_get_type(page_offset) != PAGE_TYPE_LEAF_DATA) {
-            if (cursor_idx == 0) {
-              store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), 0);
-            } else {
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-            }
-            pc = jump_target;
-            break;
-          }
-          uint16_t cell_count = page_get_cell_count(page_offset);
-          if (cell_count == 0) {
-            uint32_t chain_next = page_get_next_page_id(page_offset);
-            if (chain_next != 0 && chain_next != page_id) {
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID), chain_next);
-              pc = instr_pc;
-            } else {
-              if (cursor_idx == 0) {
-                store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-                store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), 0);
-              } else {
-                store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-              }
-              pc = jump_target;
-            }
-          } else {
-            if (cursor_idx == 0) {
-              store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), 0);
-            } else {
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-            }
-            store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), 0);
-            uint16_t rel_cell_offset = page_get_cell_offset(page_offset, 0);
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET), page_offset + rel_cell_offset);
-          }
-          break;
-        }
       case OP_NEXT_ROW:
-{
-          if (pc + 3 > code_len) {
-            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cursor_idx = load_u8((const void *)(uintptr_t)(code_off + pc));
-          uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
-          pc += 3;
-          if (cursor_idx >= 16 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK)));
-          uint32_t page_id = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID));
-          uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, page_id);
-          if (page_get_type(page_offset) != PAGE_TYPE_LEAF_DATA) {
-            pc = jump_target;
-            break;
-          }
-          int32_t cell_count = page_get_cell_count(page_offset);
-          int32_t next_cell_idx = load_i32((const void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX)) + 1;
-          if (next_cell_idx < cell_count) {
-            store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), next_cell_idx);
-            uint16_t rel_cell_offset = page_get_cell_offset(page_offset, next_cell_idx);
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET), page_offset + rel_cell_offset);
-          } else {
-            uint32_t next_page_id = page_get_next_page_id(page_offset);
-            if (next_page_id != 0 && next_page_id != page_id) {
-              if (vm_ensure_resident(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, cur_off, next_page_id, instr_pc) != VM_STATUS_RUNNING) {
-                return VM_STATUS_PAGE_FAULT;
-              }
-              uint32_t next_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, next_page_id);
-              if (page_get_type(next_offset) != PAGE_TYPE_LEAF_DATA) {
-                pc = jump_target;
-                break;
-              }
-              store_u32((void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID), next_page_id);
-              store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), 0);
-              uint16_t next_count = page_get_cell_count(next_offset);
-              if (next_count > 0) {
-                uint16_t rel_cell_offset = page_get_cell_offset(next_offset, 0);
-                store_u32((void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET), next_offset + rel_cell_offset);
-              } else {
-                store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), -1);
-                pc = instr_pc;
-              }
-            } else {
-              pc = jump_target;
-            }
-          }
-          break;
-        }
       case OP_LAST:
-{
-          if (pc + 3 > code_len) {
-            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cursor_idx = load_u8((const void *)(uintptr_t)(code_off + pc));
-          uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
-          pc += 3;
-          if (cursor_idx >= 16 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
-          }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          if (cursor_idx == 0) {
-            store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), 0);
-          } else {
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-          }
-          uint32_t page_id = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID));
-          uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, page_id);
-          if (page_get_type(page_offset) != PAGE_TYPE_LEAF_DATA) {
-            pc = jump_target;
-            break;
-          }
-          int32_t cell_count = page_get_cell_count(page_offset);
-          if (cell_count == 0) {
-            pc = jump_target;
-          } else {
-            int32_t last_idx = cell_count - 1;
-            store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), last_idx);
-            uint16_t rel_cell_offset = page_get_cell_offset(page_offset, last_idx);
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET), page_offset + rel_cell_offset);
-          }
-          break;
-        }
       case OP_PREV_ROW:
 {
           if (pc + 3 > code_len) {
@@ -205,21 +66,23 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
           pc += 3;
           if (cursor_idx >= 16 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_SCRATCH_MARK)));
-          uint32_t page_id = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_PAGE_ID));
-          uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, page_id);
-          int32_t cell_idx = load_i32((const void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX));
-          if (cell_idx > 0) {
-            int32_t prev_idx = cell_idx - 1;
-            store_i32((void *)(uintptr_t)(cur_off + VM_CUR_CELL_IDX), prev_idx);
-            uint16_t rel_cell_offset = page_get_cell_offset(page_offset, prev_idx);
-            store_u32((void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET), page_offset + rel_cell_offset);
+          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PC), pc);
+          int32_t cur_status = VM_STATUS_RUNNING;
+          if (op == OP_REWIND) {
+            cur_status = vm_cursor_rewind_raw(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, cursor_idx, jump_target, instr_pc);
+          } else           if (op == OP_NEXT_ROW) {
+            cur_status = vm_cursor_next_raw(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, cursor_idx, jump_target, instr_pc);
+          } else           if (op == OP_LAST) {
+            cur_status = vm_cursor_last_raw(ctx_off, has_buffer_pool, cursor_idx, jump_target);
           } else {
-            pc = jump_target;
+            cur_status = vm_cursor_prev_raw(ctx_off, has_buffer_pool, cursor_idx, jump_target);
           }
+          if (cur_status != VM_STATUS_RUNNING) {
+            return cur_status;
+          }
+          pc = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PC));
           break;
         }
       case OP_COLUMN_INT:
@@ -235,27 +98,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           if (cursor_idx >= 16 || reg_idx >= 64) {
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          uint32_t row_offset = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET));
-          uint32_t tbl_off = vm_resolve_table_off(ctx_off, cursor_idx);
-          uint32_t null_bitmap_bytes = load_u16((const void *)(uintptr_t)(tbl_off + 2));
-          uint32_t null_bitmap_offset = row_offset + 3;
-          uint32_t reg_off = vm_reg_off(ctx_off, reg_idx);
-          if (vm_row_is_null(null_bitmap_offset, col_idx) != 0) {
-            vm_reg_set_null(reg_off);
-            break;
-          }
-          uint32_t col_offset = vm_compute_fixed_col_offset(null_bitmap_offset, null_bitmap_bytes, tbl_off, col_idx);
-          if (op == OP_COLUMN_FLOAT) {
-            vm_reg_set_f64(reg_off, load_f64((const void *)(uintptr_t)(col_offset)));
-          } else {
-            uint8_t col_type = load_u8((const void *)(uintptr_t)(tbl_off + 4 + col_idx));
-            if (col_type == TYPE_INT32) {
-              vm_reg_set_i32(reg_off, load_i32((const void *)(uintptr_t)(col_offset)));
-            } else             if (col_type == TYPE_INT64) {
-              vm_reg_set_i64(reg_off, load_i64((const void *)(uintptr_t)(col_offset)));
-            }
-          }
+          vm_column_fixed_raw(ctx_off, cursor_idx, col_idx, reg_idx, op == OP_COLUMN_FLOAT ? 1 : 0);
           break;
         }
       case OP_COLUMN_UUID:
@@ -273,65 +116,10 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           if (cursor_idx >= 16 || reg_idx >= 64) {
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
-          uint32_t row_offset = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET));
-          uint32_t tbl_off = vm_resolve_table_off(ctx_off, cursor_idx);
-          uint32_t num_cols = load_u16((const void *)(uintptr_t)(tbl_off + 0));
-          uint32_t null_bitmap_bytes = load_u16((const void *)(uintptr_t)(tbl_off + 2));
-          uint32_t null_bitmap_offset = row_offset + 3;
-          uint32_t reg_off = vm_reg_off(ctx_off, reg_idx);
-          if (vm_row_is_null(null_bitmap_offset, col_idx) != 0) {
-            vm_reg_set_null(reg_off);
-            break;
+          int32_t col_status = vm_column_var_raw(ctx_off, arena_base, cursor_idx, col_idx, reg_idx, op == OP_COLUMN_BLOB ? 1 : 0, instr_pc);
+          if (col_status != VM_STATUS_RUNNING) {
+            return col_status;
           }
-          if (op != OP_COLUMN_BLOB) {
-            uint8_t col_type = load_u8((const void *)(uintptr_t)(tbl_off + 4 + col_idx));
-            if (col_type == TYPE_UUID || col_type == TYPE_ULID) {
-              uint32_t col_offset = vm_compute_fixed_col_offset(null_bitmap_offset, null_bitmap_bytes, tbl_off, col_idx);
-              uint32_t out_len = col_type == TYPE_UUID ? 36 : 26;
-              uint32_t out_off = vm_scratch_alloc(ctx_off, arena_base, out_len);
-              if (out_off == 0) {
-                return vm_oom_status(ctx_off, instr_pc);
-              }
-              if (col_type == TYPE_UUID) {
-                vm_uuid_decode_view(col_offset, out_off);
-              } else {
-                vm_ulid_decode_view(col_offset, out_off);
-              }
-              vm_reg_set_slice(reg_off, col_type, out_off, out_len);
-              break;
-            }
-          }
-          uint8_t target_type = op == OP_COLUMN_BLOB ? TYPE_BLOB : TYPE_TEXT;
-          uint16_t row_len = load_u16((const void *)(uintptr_t)(row_offset + 1));
-          uint32_t var_table_offset = vm_compute_fixed_col_offset(null_bitmap_offset, null_bitmap_bytes, tbl_off, num_cols);
-          uint32_t var_idx = vm_compute_var_col_idx(tbl_off, col_idx);
-          uint32_t entry_offset = var_table_offset + (var_idx << 2);
-          if (row_len > MAX_ROW_SIZE || entry_offset + 4 > row_offset + row_len) {
-            vm_reg_set_null(reg_off);
-            break;
-          }
-          uint16_t rel_offset = load_u16((const void *)(uintptr_t)(entry_offset));
-          uint16_t len = load_u16((const void *)(uintptr_t)(entry_offset + 2));
-          if ((len & OVERFLOW_LEN_FLAG) != 0) {
-            if (rel_offset + OVERFLOW_DESCRIPTOR_SIZE > row_len || row_offset + rel_offset < entry_offset + 4) {
-              vm_reg_set_null(reg_off);
-              break;
-            }
-            uint32_t first_pid = load_u32((const void *)(uintptr_t)(row_offset + rel_offset));
-            uint32_t total_len = load_u32((const void *)(uintptr_t)(row_offset + rel_offset + 4));
-            if (total_len == 0 || first_pid <= 1) {
-              vm_reg_set_slice(reg_off, target_type, 0, 0);
-            } else {
-              vm_reg_set_overflow(reg_off, target_type, first_pid, total_len);
-            }
-            break;
-          }
-          if (rel_offset + len > row_len || (len > 0 && row_offset + rel_offset < entry_offset + 4)) {
-            vm_reg_set_null(reg_off);
-            break;
-          }
-          vm_reg_set_slice(reg_off, target_type, row_offset + rel_offset, len);
           break;
         }
       case OP_INDEX_SEEK_EQ:
@@ -347,72 +135,14 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_miss = load_u16((const void *)(uintptr_t)(code_off + pc + 4));
           pc += 6;
           if (index_cursor_idx >= 16 || data_cursor_idx >= 16 || reg_key >= 64 || jump_miss > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          uint32_t key_reg_off = vm_reg_off(ctx_off, reg_key);
-          if (load_u8((const void *)(uintptr_t)(key_reg_off + VM_REG_IS_NULL)) != 0) {
-            uint32_t data_cur_off = vm_cursor_off(ctx_off, data_cursor_idx);
-            if (data_cursor_idx == 0) {
-              store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), 0);
-            } else {
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-            }
-            pc = jump_miss;
-            break;
+          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PC), pc);
+          int32_t seek_status = vm_index_seek_raw(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, index_cursor_idx, data_cursor_idx, reg_key, key_type, jump_miss, op == OP_INDEX_SEEK_EQ ? 1 : 0, instr_pc);
+          if (seek_status != VM_STATUS_RUNNING) {
+            return seek_status;
           }
-          int32_t key_mat_status = vm_ensure_reg_materialized(ctx_off, key_reg_off, instr_pc);
-          if (key_mat_status != VM_STATUS_RUNNING) {
-            return key_mat_status;
-          }
-          uint32_t idx_cur_off = vm_cursor_off(ctx_off, index_cursor_idx);
-          uint32_t root_pid = load_u32((const void *)(uintptr_t)(idx_cur_off + VM_CUR_ROOT_PAGE_ID));
-          uint32_t curr_page_id = root_pid != 0 ? root_pid : load_u32((const void *)(uintptr_t)(idx_cur_off + VM_CUR_PAGE_ID));
-          int32_t found = 0;
-          int64_t matched_rowid = 0LL;
-          uint32_t hops = 0;
-          while (curr_page_id != 0) {
-            hops++;
-            if (hops > 100000) {
-              return vm_set_status(ctx_off, instr_pc, VM_STATUS_ERROR);
-            }
-            if (vm_ensure_resident(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, idx_cur_off, curr_page_id, instr_pc) != VM_STATUS_RUNNING) {
-              return VM_STATUS_PAGE_FAULT;
-            }
-            uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, curr_page_id);
-            int32_t matched_slot = vm_index_seek_leaf(ctx_off, page_offset, key_type, key_reg_off, op == OP_INDEX_SEEK_EQ ? 1 : 0);
-            if (matched_slot >= 0) {
-              found = 1;
-              store_u32((void *)(uintptr_t)(idx_cur_off + VM_CUR_PAGE_ID), curr_page_id);
-              store_i32((void *)(uintptr_t)(idx_cur_off + VM_CUR_CELL_IDX), matched_slot);
-              uint16_t cell_offset = page_get_cell_offset(page_offset, matched_slot);
-              uint16_t k_len = load_u16((const void *)(uintptr_t)(page_offset + cell_offset));
-              matched_rowid = load_i64((const void *)(uintptr_t)(page_offset + cell_offset + 2 + k_len));
-              break;
-            }
-            curr_page_id = page_get_next_page_id(page_offset);
-          }
-          if (found == 0) {
-            uint32_t data_cur_off = vm_cursor_off(ctx_off, data_cursor_idx);
-            if (data_cursor_idx == 0) {
-              store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), 0);
-            } else {
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-            }
-            pc = jump_miss;
-          } else {
-            if (vm_position_data_cursor(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, data_cursor_idx, matched_rowid, instr_pc) != VM_STATUS_RUNNING) {
-              return VM_STATUS_PAGE_FAULT;
-            }
-            uint32_t data_cur_off = vm_cursor_off(ctx_off, data_cursor_idx);
-            if (data_cursor_idx == 0) {
-              store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), 0);
-            } else {
-              store_u32((void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK), load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED)));
-            }
-          }
+          pc = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PC));
           break;
         }
       case OP_INDEX_NEXT:
@@ -425,37 +155,14 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_eof = load_u16((const void *)(uintptr_t)(code_off + pc + 2));
           pc += 4;
           if (index_cursor_idx >= 16 || data_cursor_idx >= 16 || jump_eof > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          uint32_t data_cur_off = vm_cursor_off(ctx_off, data_cursor_idx);
-          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), load_u32((const void *)(uintptr_t)(data_cur_off + VM_CUR_SCRATCH_MARK)));
-          uint32_t idx_cur_off = vm_cursor_off(ctx_off, index_cursor_idx);
-          uint32_t curr_page_id = load_u32((const void *)(uintptr_t)(idx_cur_off + VM_CUR_PAGE_ID));
-          uint32_t page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, curr_page_id);
-          int32_t cell_count = page_get_cell_count(page_offset);
-          int32_t next_cell_idx = load_i32((const void *)(uintptr_t)(idx_cur_off + VM_CUR_CELL_IDX)) + 1;
-          if (next_cell_idx >= cell_count) {
-            curr_page_id = page_get_next_page_id(page_offset);
-            if (curr_page_id == 0) {
-              pc = jump_eof;
-              break;
-            }
-            if (vm_ensure_resident(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, idx_cur_off, curr_page_id, instr_pc) != VM_STATUS_RUNNING) {
-              return VM_STATUS_PAGE_FAULT;
-            }
-            page_offset = vm_resolve_page_offset(ctx_off, has_buffer_pool, curr_page_id);
-            next_cell_idx = 0;
-            store_u32((void *)(uintptr_t)(idx_cur_off + VM_CUR_PAGE_ID), curr_page_id);
-            store_i32((void *)(uintptr_t)(idx_cur_off + VM_CUR_CELL_IDX), -1);
+          store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PC), pc);
+          int32_t idx_next_status = vm_index_next_raw(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, index_cursor_idx, data_cursor_idx, jump_eof, instr_pc);
+          if (idx_next_status != VM_STATUS_RUNNING) {
+            return idx_next_status;
           }
-          uint16_t cell_offset = page_get_cell_offset(page_offset, next_cell_idx);
-          uint16_t k_len = load_u16((const void *)(uintptr_t)(page_offset + cell_offset));
-          int64_t matched_rowid = load_i64((const void *)(uintptr_t)(page_offset + cell_offset + 2 + k_len));
-          if (vm_position_data_cursor(ctx_off, has_buffer_pool, page_to_slot_off, page_to_slot_buckets, data_cursor_idx, matched_rowid, instr_pc) != VM_STATUS_RUNNING) {
-            return VM_STATUS_PAGE_FAULT;
-          }
-          store_u32((void *)(uintptr_t)(idx_cur_off + VM_CUR_PAGE_ID), curr_page_id);
-          store_i32((void *)(uintptr_t)(idx_cur_off + VM_CUR_CELL_IDX), next_cell_idx);
+          pc = load_u32((const void *)(uintptr_t)(ctx_off + VM_CTX_PC));
           break;
         }
       case OP_IS_NULL:
@@ -469,7 +176,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 2));
           pc += 4;
           if (cursor_idx >= 16 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint32_t cur_off = vm_cursor_off(ctx_off, cursor_idx);
           uint32_t row_offset = load_u32((const void *)(uintptr_t)(cur_off + VM_CUR_ROW_OFFSET));
@@ -494,18 +201,14 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 2));
           pc += 4;
           if (reg_a >= 64 || reg_b >= 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint32_t off_a = vm_reg_off(ctx_off, reg_a);
           uint32_t off_b = vm_reg_off(ctx_off, reg_b);
           if (load_u8((const void *)(uintptr_t)(off_a + VM_REG_IS_NULL)) == 0 && load_u8((const void *)(uintptr_t)(off_b + VM_REG_IS_NULL)) == 0) {
-            int32_t mat_a = vm_ensure_reg_materialized(ctx_off, off_a, instr_pc);
-            if (mat_a != VM_STATUS_RUNNING) {
-              return mat_a;
-            }
-            int32_t mat_b = vm_ensure_reg_materialized(ctx_off, off_b, instr_pc);
-            if (mat_b != VM_STATUS_RUNNING) {
-              return mat_b;
+            int32_t mat_pair = vm_ensure_reg_pair_materialized(ctx_off, off_a, off_b, instr_pc);
+            if (mat_pair != VM_STATUS_RUNNING) {
+              return mat_pair;
             }
           }
           int32_t cmp = vm_compare_reg_3vl(off_a, off_b);
@@ -540,7 +243,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           }
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc));
           if (jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           pc = jump_target;
           break;
@@ -560,20 +263,16 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 2));
           pc += 4;
           if (reg_str >= 64 || reg_pat >= 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint32_t s_off = vm_reg_off(ctx_off, reg_str);
           uint32_t p_off = vm_reg_off(ctx_off, reg_pat);
           if (load_u8((const void *)(uintptr_t)(s_off + VM_REG_IS_NULL)) != 0 || load_u8((const void *)(uintptr_t)(p_off + VM_REG_IS_NULL)) != 0) {
             break;
           }
-          int32_t mat_s = vm_ensure_reg_materialized(ctx_off, s_off, instr_pc);
-          if (mat_s != VM_STATUS_RUNNING) {
-            return mat_s;
-          }
-          int32_t mat_p = vm_ensure_reg_materialized(ctx_off, p_off, instr_pc);
-          if (mat_p != VM_STATUS_RUNNING) {
-            return mat_p;
+          int32_t mat_str = vm_ensure_reg_pair_materialized(ctx_off, s_off, p_off, instr_pc);
+          if (mat_str != VM_STATUS_RUNNING) {
+            return mat_str;
           }
           uint32_t s_data = load_u32((const void *)(uintptr_t)(s_off + VM_REG_DATA_OFF));
           uint32_t s_len = load_u32((const void *)(uintptr_t)(s_off + VM_REG_DATA_LEN));
@@ -608,7 +307,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 3));
           pc += 5;
           if (reg_val >= 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint32_t reg_val_off = vm_reg_off(ctx_off, reg_val);
           if (load_u8((const void *)(uintptr_t)(reg_val_off + VM_REG_IS_NULL)) == 0) {
@@ -716,7 +415,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
           pc += 3;
           if (count_reg >= 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint32_t reg_off = vm_reg_off(ctx_off, count_reg);
           int32_t val = load_u8((const void *)(uintptr_t)(reg_off + VM_REG_IS_NULL)) != 0 ? 0 : load_i32((const void *)(uintptr_t)(reg_off + VM_REG_I32));
@@ -746,11 +445,9 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           if (dest_reg >= 64 || start_arg_reg + num_args > 64) {
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          for (uint32_t a = 0; a < num_args; a++) {
-            int32_t arg_mat = vm_ensure_reg_materialized(ctx_off, vm_reg_off(ctx_off, start_arg_reg + a), instr_pc);
-            if (arg_mat != VM_STATUS_RUNNING) {
-              return arg_mat;
-            }
+          int32_t arg_mat = vm_ensure_reg_range_materialized(ctx_off, start_arg_reg, num_args, instr_pc);
+          if (arg_mat != VM_STATUS_RUNNING) {
+            return arg_mat;
           }
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_UDF_INSTR_PC), instr_pc);
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_UDF_ID), udf_id);
@@ -842,13 +539,9 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
             vm_reg_set_null(dest_off);
             break;
           }
-          int32_t lev_mat1 = vm_ensure_reg_materialized(ctx_off, s1_off, instr_pc);
-          if (lev_mat1 != VM_STATUS_RUNNING) {
-            return lev_mat1;
-          }
-          int32_t lev_mat2 = vm_ensure_reg_materialized(ctx_off, s2_off, instr_pc);
-          if (lev_mat2 != VM_STATUS_RUNNING) {
-            return lev_mat2;
+          int32_t lev_mat = vm_ensure_reg_pair_materialized(ctx_off, s1_off, s2_off, instr_pc);
+          if (lev_mat != VM_STATUS_RUNNING) {
+            return lev_mat;
           }
           int32_t dist = vm_str_levenshtein_view(load_u32((const void *)(uintptr_t)(s1_off + VM_REG_DATA_OFF)), load_u32((const void *)(uintptr_t)(s1_off + VM_REG_DATA_LEN)), load_u32((const void *)(uintptr_t)(s2_off + VM_REG_DATA_OFF)), load_u32((const void *)(uintptr_t)(s2_off + VM_REG_DATA_LEN)), 255);
           vm_reg_set_i32(dest_off, dist);
@@ -936,11 +629,9 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           if (sorter_id >= 4 || cursor_idx >= 16 || num_keys > 8 || start_reg + num_keys > 64) {
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          for (uint32_t k = 0; k < num_keys; k++) {
-            int32_t k_mat = vm_ensure_reg_materialized(ctx_off, vm_reg_off(ctx_off, start_reg + k), instr_pc);
-            if (k_mat != VM_STATUS_RUNNING) {
-              return k_mat;
-            }
+          int32_t k_mat = vm_ensure_reg_range_materialized(ctx_off, start_reg, num_keys, instr_pc);
+          if (k_mat != VM_STATUS_RUNNING) {
+            return k_mat;
           }
           int32_t ins_status = vm_sorter_insert_raw(ctx_off, arena_base, sorter_id, start_reg, num_keys, cursor_idx);
           if (ins_status != VM_STATUS_RUNNING) {
@@ -975,7 +666,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
           pc += 3;
           if (sorter_id >= 4 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PC), pc);
@@ -1041,11 +732,9 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           if (op == OP_STR_CONCAT) {
-            for (uint32_t i = 0; i < num_regs; i++) {
-              int32_t c_mat = vm_ensure_reg_materialized(ctx_off, vm_reg_off(ctx_off, start_reg + i), instr_pc);
-              if (c_mat != VM_STATUS_RUNNING) {
-                return c_mat;
-              }
+            int32_t c_mat = vm_ensure_reg_range_materialized(ctx_off, start_reg, num_regs, instr_pc);
+            if (c_mat != VM_STATUS_RUNNING) {
+              return c_mat;
             }
             int32_t concat_status = vm_str_concat(ctx_off, arena_base, start_reg, num_regs, dest_reg, instr_pc);
             if (concat_status != VM_STATUS_RUNNING) {
@@ -1102,11 +791,9 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           if (agg_id >= 4 || num_keys > 8 || start_key_reg + num_keys > 64 || (val_reg != 255 && val_reg >= 64)) {
             return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
-          for (uint32_t k = 0; k < num_keys; k++) {
-            int32_t ak_mat = vm_ensure_reg_materialized(ctx_off, vm_reg_off(ctx_off, start_key_reg + k), instr_pc);
-            if (ak_mat != VM_STATUS_RUNNING) {
-              return ak_mat;
-            }
+          int32_t ak_mat = vm_ensure_reg_range_materialized(ctx_off, start_key_reg, num_keys, instr_pc);
+          if (ak_mat != VM_STATUS_RUNNING) {
+            return ak_mat;
           }
           int32_t step_status = vm_agg_step_raw(ctx_off, arena_base, agg_id, start_key_reg, num_keys, val_reg, raw_func_id);
           if (step_status != VM_STATUS_RUNNING) {
@@ -1126,7 +813,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 3));
           pc += 5;
           if (agg_id >= 4 || out_key_reg >= 64 || out_acc_reg + 4 > 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_SCRATCH_ARENA_USED), 0);
           store_u32((void *)(uintptr_t)(ctx_off + VM_CTX_PC), pc);
@@ -1163,7 +850,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           uint32_t jump_target = load_u16((const void *)(uintptr_t)(code_off + pc + 1));
           pc += 3;
           if (reg >= 64 || jump_target > code_len) {
-            return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+            return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
           }
           uint8_t is_null = load_u8((const void *)(uintptr_t)(vm_reg_off(ctx_off, reg) + VM_REG_IS_NULL));
           if ((op == OP_REG_IS_NULL && is_null != 0) || (op == OP_REG_IS_NOT_NULL && is_null == 0)) {
@@ -1172,7 +859,7 @@ int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint
           break;
         }
       default:
-        return vm_set_status(ctx_off, pc, VM_STATUS_INVALID_BYTECODE);
+        return vm_set_status(ctx_off, instr_pc, VM_STATUS_INVALID_BYTECODE);
     }
   }
   return vm_set_status(ctx_off, pc, VM_STATUS_DONE);

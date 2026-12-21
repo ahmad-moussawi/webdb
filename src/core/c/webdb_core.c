@@ -12,6 +12,7 @@
 #include "page.h"
 #include "catalog.h"
 #include "vm_helpers.h"
+#include "vm_cursor.h"
 #include "vm.h"
 
 // Include source files directly for single-unit compilation
@@ -21,6 +22,7 @@
 #include "page.c"
 #include "catalog.c"
 #include "vm_helpers.c"
+#include "vm_cursor.c"
 #include "vm.c"
 
 // Freestanding library symbol definitions for LLVM loop idiom lowering

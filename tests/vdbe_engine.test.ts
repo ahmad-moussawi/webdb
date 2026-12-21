@@ -10,6 +10,8 @@ import {
   page_serialize_row,
   page_deserialize_row,
   page_set_next_page_id,
+  page_init_index_leaf,
+  page_insert_index_leaf_cell,
 } from "../src/core/index.js";
 import { compileQuery } from "../src/host/compiler/compiler.js";
 import {
@@ -1590,6 +1592,112 @@ describe("VDBE Execution Engine - Milestones 1-4 (tests/vdbe_engine.test.ts)", (
       expect(status).toBe(VmStatus.DONE);
       expect(ctx.registers[1]).toBe(0);
       expect(ctx.registers[2]).toBe(0); // skipped
+    });
+  });
+
+  describe("OP_INDEX_NEXT empty index leaf skipping", () => {
+    const buildIndexScanBytecode = (): Uint8Array => {
+      // 0..5:   OP_OPEN_CURSOR data=0, root=2
+      // 6..11:  OP_OPEN_INDEX  idx=1, root=3
+      // 12..17: OP_LOAD_INT    r0, 0
+      // 18..24: OP_INDEX_SEEK_GE idx=1, data=0, key=r0, type=INT32, miss=35
+      // 25..26: OP_EMIT_ROW    data=0
+      // 27..31: OP_INDEX_NEXT  idx=1, data=0, eof=35
+      // 32..34: OP_JUMP        25
+      // 35:     OP_HALT
+      const code = new Uint8Array([
+        OpCode.OP_OPEN_CURSOR, 0, 2, 0, 0, 0,
+        OpCode.OP_OPEN_INDEX, 1, 3, 0, 0, 0,
+        OpCode.OP_LOAD_INT, 0, 0, 0, 0, 0,
+        OpCode.OP_INDEX_SEEK_GE, 1, 0, 0, DataType.INT32, 35, 0,
+        OpCode.OP_EMIT_ROW, 0,
+        OpCode.OP_INDEX_NEXT, 1, 0, 35, 0,
+        OpCode.OP_JUMP, 25, 0,
+        OpCode.OP_HALT,
+      ]);
+      return code;
+    };
+
+    const readEmittedIds = (view: DataView, count: number): number[] => {
+      let offset = RESULT_BUFFER_OFFSET;
+      const ids: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const rowLen = view.getUint16(offset, true);
+        const row = page_deserialize_row(testTable.columns, view, offset + 2);
+        ids.push(row.id as number);
+        offset += 2 + rowLen;
+      }
+      return ids;
+    };
+
+    const createEngineAndView = async () => {
+      const memory = createWasmMemory(Math.ceil(TOTAL_MEMORY_BYTES / 65536));
+      const { vm_step: engineStep } = await testEngine().init(memory);
+      const view = new DataView(memory.buffer);
+      return { engineStep, view };
+    };
+
+    const setupDataPage = (view: DataView): void => {
+      page_init(view, PAGE_SIZE); // page 2
+      page_insert_row(
+        view,
+        PAGE_SIZE,
+        page_serialize_row(testTable, { id: 1, name: "Alpha", val: 1.0 }),
+      );
+      page_insert_row(
+        view,
+        PAGE_SIZE,
+        page_serialize_row(testTable, { id: 2, name: "Beta", val: 2.0 }),
+      );
+    };
+
+    it("skips empty middle index leaf pages and continues scanning", async () => {
+      const { engineStep, view } = await createEngineAndView();
+      setupDataPage(view);
+
+      // page 3 -> page 4 (empty) -> page 5
+      page_init_index_leaf(view, 2 * PAGE_SIZE, 4);
+      page_insert_index_leaf_cell(view, 2 * PAGE_SIZE, DataType.INT32, 10, (2n << 16n) | 0n);
+      page_init_index_leaf(view, 3 * PAGE_SIZE, 5); // empty middle leaf
+      page_init_index_leaf(view, 4 * PAGE_SIZE, 0);
+      page_insert_index_leaf_cell(view, 4 * PAGE_SIZE, DataType.INT32, 20, (2n << 16n) | 1n);
+
+      const ctx = createVmContext();
+      resetVmContext(ctx, testTable);
+      expect(engineStep(ctx, view, buildIndexScanBytecode())).toBe(VmStatus.DONE);
+      expect(ctx.resultCount).toBe(2);
+      expect(readEmittedIds(view, ctx.resultCount)).toEqual([1, 2]);
+    });
+
+    it("terminates cleanly on an empty trailing index leaf page", async () => {
+      const { engineStep, view } = await createEngineAndView();
+      setupDataPage(view);
+
+      // page 3 -> page 4 (empty) -> 0
+      page_init_index_leaf(view, 2 * PAGE_SIZE, 4);
+      page_insert_index_leaf_cell(view, 2 * PAGE_SIZE, DataType.INT32, 10, (2n << 16n) | 0n);
+      page_init_index_leaf(view, 3 * PAGE_SIZE, 0); // empty final leaf
+
+      const ctx = createVmContext();
+      resetVmContext(ctx, testTable);
+      expect(engineStep(ctx, view, buildIndexScanBytecode())).toBe(VmStatus.DONE);
+      expect(ctx.resultCount).toBe(1);
+      expect(readEmittedIds(view, ctx.resultCount)).toEqual([1]);
+    });
+
+    it("terminates cleanly on a self-looping index leaf page", async () => {
+      const { engineStep, view } = await createEngineAndView();
+      setupDataPage(view);
+
+      // page 3 -> page 3 (self-loop guard)
+      page_init_index_leaf(view, 2 * PAGE_SIZE, 3);
+      page_insert_index_leaf_cell(view, 2 * PAGE_SIZE, DataType.INT32, 10, (2n << 16n) | 0n);
+
+      const ctx = createVmContext();
+      resetVmContext(ctx, testTable);
+      expect(engineStep(ctx, view, buildIndexScanBytecode())).toBe(VmStatus.DONE);
+      expect(ctx.resultCount).toBe(1);
+      expect(readEmittedIds(view, ctx.resultCount)).toEqual([1]);
     });
   });
 });

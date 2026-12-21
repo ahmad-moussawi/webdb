@@ -688,6 +688,49 @@ export function vm_ensure_reg_materialized(
 
 /**
  * @export_c
+ * Materializes a contiguous range of registers `[start_reg, start_reg + count)`.
+ */
+export function vm_ensure_reg_range_materialized(
+  view: DataView,
+  ctx_off: u32,
+  start_reg: u32,
+  count: u32,
+  instr_pc: u32,
+): i32 {
+  for (let i: u32 = 0; i < count; i++) {
+    const status: i32 = vm_ensure_reg_materialized(
+      view,
+      ctx_off,
+      vm_reg_off(ctx_off, start_reg + i),
+      instr_pc,
+    );
+    if (status !== VmStatus.RUNNING) {
+      return status;
+    }
+  }
+  return VmStatus.RUNNING;
+}
+
+/**
+ * @export_c
+ * Materializes a pair of registers given their byte offsets.
+ */
+export function vm_ensure_reg_pair_materialized(
+  view: DataView,
+  ctx_off: u32,
+  off_a: u32,
+  off_b: u32,
+  instr_pc: u32,
+): i32 {
+  const mat_a: i32 = vm_ensure_reg_materialized(view, ctx_off, off_a, instr_pc);
+  if (mat_a !== VmStatus.RUNNING) {
+    return mat_a;
+  }
+  return vm_ensure_reg_materialized(view, ctx_off, off_b, instr_pc);
+}
+
+/**
+ * @export_c
  * Pure JS equivalent: `ctx.registers[dst_idx] = ctx.registers[src_idx]`
  */
 export function vm_reg_copy(
