@@ -119,6 +119,7 @@ export type AggFunc = "count" | "sum" | "avg" | "min" | "max";
 export interface AggExpr {
   func: AggFunc;
   colName?: string;
+  expr?: ExprNode;
   alias?: string;
   fromHaving?: boolean;
 }
@@ -608,7 +609,22 @@ export interface ResolvedColumn {
 export function resolveColumnAcrossTables(
   colName: string,
   tables: TableMeta[],
+  originalTables?: TableMeta[],
 ): ResolvedColumn | null {
+  if (originalTables && originalTables !== tables) {
+    const orig = resolveColumnAcrossTables(colName, originalTables);
+    if (!orig) return null;
+    const execIdx = tables.indexOf(orig.table);
+    if (execIdx === -1) return null;
+    return {
+      tableIdx: execIdx,
+      cursor: execIdx,
+      colIdx: orig.colIdx,
+      col: orig.col,
+      table: orig.table,
+    };
+  }
+
   if (colName.includes(".")) {
     const parts = colName.split(".");
     const tblName = parts[0];
@@ -649,6 +665,61 @@ export function resolveColumnAcrossTables(
   return null;
 }
 
+function columnsMatch(
+  a: string,
+  b: string,
+  executionTables: TableMeta[],
+  originalTables?: TableMeta[],
+): boolean {
+  if (a.toLowerCase() === b.toLowerCase()) return true;
+  const ra = resolveColumnAcrossTables(a, executionTables, originalTables);
+  const rb = resolveColumnAcrossTables(b, executionTables, originalTables);
+  if (ra && rb) {
+    return ra.tableIdx === rb.tableIdx && ra.colIdx === rb.colIdx;
+  }
+  return false;
+}
+
+function exprsEqualNormalized(
+  a: ExprNode,
+  b: ExprNode,
+  executionTables: TableMeta[],
+  originalTables?: TableMeta[],
+): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === "col" && b.type === "col") {
+    return columnsMatch(a.name, b.name, executionTables, originalTables);
+  }
+  if (a.type === "literal" && b.type === "literal") {
+    return a.value === b.value;
+  }
+  if (a.type === "binary" && b.type === "binary") {
+    return (
+      a.op === b.op &&
+      exprsEqualNormalized(a.left, b.left, executionTables, originalTables) &&
+      exprsEqualNormalized(a.right, b.right, executionTables, originalTables)
+    );
+  }
+  if (a.type === "fn" && b.type === "fn") {
+    if (a.name.toLowerCase() !== b.name.toLowerCase()) return false;
+    if (a.args.length !== b.args.length) return false;
+    for (let i = 0; i < a.args.length; i++) {
+      if (
+        !exprsEqualNormalized(
+          a.args[i],
+          b.args[i],
+          executionTables,
+          originalTables,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function createRegAllocator(startReg: number): () => number {
   let next = startReg;
   return () => {
@@ -683,6 +754,7 @@ function emitFilterLhsToReg(
   missingColMsg: string,
   udfNameMap?: Map<string, number>,
   joinNullFlags?: JoinNullFlags,
+  originalTables?: TableMeta[],
 ): void {
   if (filter.expr) {
     emitExpression(
@@ -696,13 +768,14 @@ function emitFilterLhsToReg(
       undefined,
       all,
       joinNullFlags,
+      originalTables,
     );
     return;
   }
   if (!filter.colName) {
     throw new Error(missingColMsg);
   }
-  const resolved = resolveColumnAcrossTables(filter.colName, all);
+  const resolved = resolveColumnAcrossTables(filter.colName, all, originalTables);
   if (resolved) {
     emitReadColumnGuarded(
       emitter,
@@ -727,6 +800,7 @@ function emitFilterLhsToReg(
       undefined,
       all,
       joinNullFlags,
+      originalTables,
     );
   } catch {
     throw new Error(`Column "${filter.colName}" not found in tables`);
@@ -745,6 +819,7 @@ function emitWhereLeaf(
   filterSetMap?: Map<QueryFilter, number>,
   scratchBaseReg: number = 50,
   joinNullFlags?: JoinNullFlags,
+  originalTables?: TableMeta[],
 ): void {
   const all = tables ?? [table];
   const regCol = leafIdx * 2;
@@ -762,6 +837,7 @@ function emitWhereLeaf(
       undefined,
       all,
       joinNullFlags,
+      originalTables,
     );
     emitter.emitUint8(OpCode.OP_LOAD_INT);
     emitter.emitUint8(regConst);
@@ -790,6 +866,7 @@ function emitWhereLeaf(
         undefined,
         all,
         joinNullFlags,
+        originalTables,
       );
       emitter.emitUint8(
         jumpIfNull ? OpCode.OP_REG_IS_NULL : OpCode.OP_REG_IS_NOT_NULL,
@@ -801,7 +878,11 @@ function emitWhereLeaf(
     if (!filter.colName) {
       throw new Error(`Filter leaf node missing colName`);
     }
-    const resolved = resolveColumnAcrossTables(filter.colName, all);
+    const resolved = resolveColumnAcrossTables(
+      filter.colName,
+      all,
+      originalTables,
+    );
     if (!resolved) {
       throw new Error(`Column "${filter.colName}" not found in tables`);
     }
@@ -859,6 +940,7 @@ function emitWhereLeaf(
       `Filter IN leaf node missing colName`,
       udfNameMap,
       joinNullFlags,
+      originalTables,
     );
 
     const setIdx = filterSetMap?.get(filter) ?? 0;
@@ -911,6 +993,7 @@ function emitWhereLeaf(
     `Filter leaf node missing colName`,
     udfNameMap,
     joinNullFlags,
+    originalTables,
   );
 
   const cmpOpcode = getCmpOpcode(filter.op);
@@ -1181,6 +1264,7 @@ function emitFilterTree(
   filterSetMap?: Map<QueryFilter, number>,
   scratchBaseReg: number = 50,
   joinNullFlags?: JoinNullFlags,
+  originalTables?: TableMeta[],
 ): void {
   if (!root) return;
   const truePatches: number[] = [];
@@ -1203,6 +1287,7 @@ function emitFilterTree(
         filterSetMap,
         scratchBaseReg,
         joinNullFlags,
+        originalTables,
       ),
     true,
   );
@@ -1217,6 +1302,7 @@ export function inferExprType(
   table: TableMeta,
   udfDefs?: Map<string, { returnType?: DataType }>,
   tables?: TableMeta[],
+  originalTables?: TableMeta[],
 ): DataType {
   if (expr.type === "literal") {
     if (typeof expr.value === "number") {
@@ -1227,7 +1313,7 @@ export function inferExprType(
   }
   if (expr.type === "col") {
     const all = tables ?? [table];
-    const resolved = resolveColumnAcrossTables(expr.name, all);
+    const resolved = resolveColumnAcrossTables(expr.name, all, originalTables);
     return resolved ? resolved.col.type : DataType.TEXT;
   }
   if (expr.type === "binary") {
@@ -1266,6 +1352,7 @@ export function inferExprType(
         const resolved = resolveColumnAcrossTables(
           (expr.args[0] as any).name,
           tables ?? [table],
+          originalTables,
         );
         if (resolved && resolved.col.type === DataType.INT32 && fn !== "avg")
           return DataType.INT32;
@@ -1288,6 +1375,7 @@ export function emitExpression(
   resolveReg?: (name?: string, expr?: ExprNode) => number | undefined,
   tables?: TableMeta[],
   joinNullFlags?: JoinNullFlags,
+  originalTables?: TableMeta[],
 ): void {
   if (resolveReg) {
     const colName = expr.type === "col" ? expr.name : undefined;
@@ -1340,7 +1428,7 @@ export function emitExpression(
       );
     }
     const all = tables ?? [table];
-    const resolved = resolveColumnAcrossTables(expr.name, all);
+    const resolved = resolveColumnAcrossTables(expr.name, all, originalTables);
     if (!resolved) {
       if (expr.name === "*") {
         emitter.emitUint8(OpCode.OP_LOAD_NULL);
@@ -1376,6 +1464,7 @@ export function emitExpression(
       resolveReg,
       tables,
       joinNullFlags,
+      originalTables,
     );
     emitExpression(
       expr.right,
@@ -1388,6 +1477,7 @@ export function emitExpression(
       resolveReg,
       tables,
       joinNullFlags,
+      originalTables,
     );
 
     let opCode = OpCode.OP_ADD;
@@ -1459,6 +1549,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       emitter.emitUint8(unaryOp);
       emitter.emitUint8(srcReg);
@@ -1481,6 +1572,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       emitExpression(
         expr.args[1] ?? { type: "literal", value: 1 },
@@ -1493,6 +1585,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       if (expr.args[2] !== undefined) {
         emitExpression(
@@ -1506,6 +1599,7 @@ export function emitExpression(
           resolveReg,
           tables,
           joinNullFlags,
+          originalTables,
         );
       } else {
         emitter.emitUint8(OpCode.OP_LOAD_NULL);
@@ -1533,6 +1627,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       emitExpression(
         expr.args[1] ?? { type: "literal", value: null },
@@ -1545,6 +1640,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       emitter.emitUint8(OpCode.OP_STR_LEVENSHTEIN);
       emitter.emitUint8(regStr1);
@@ -1568,6 +1664,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
       emitExpression(
         expr.args[1] ?? { type: "literal", value: "" },
@@ -1580,6 +1677,7 @@ export function emitExpression(
         resolveReg,
         tables,
         joinNullFlags,
+        originalTables,
       );
 
       emitter.emitUint8(patternOp);
@@ -1622,6 +1720,7 @@ export function emitExpression(
           resolveReg,
           tables,
           joinNullFlags,
+          originalTables,
         );
       }
       const op =
@@ -2288,6 +2387,9 @@ export function compileQuery(
     plan.table,
     ...(plan.joinedTables?.map((j) => j.table) ?? []),
   ];
+  // Preserve caller-supplied select expressions before planners inject default
+  // join projections via materializeOutputSelectExprs().
+  const userSelectExprs = plan.selectExprs;
 
   // Optimize plan through unified QueryPlanner
   const queryPlanner = resolveQueryPlanner(options?.planner ?? plan.planner);
@@ -2297,7 +2399,25 @@ export function compileQuery(
   const whereMetrics = opt.whereMetrics;
   const planMetrics = opt.metrics;
 
-  if (opt.isAlwaysFalse) {
+  const isJoinQuery =
+    plan.joinedTables !== undefined && plan.joinedTables.length > 0;
+  const isAggQuery =
+    (plan.aggregates !== undefined && plan.aggregates.length > 0) ||
+    (plan.groupBy !== undefined && plan.groupBy.length > 0);
+  const isGlobalAgg =
+    plan.aggregates !== undefined &&
+    plan.aggregates.length > 0 &&
+    (!plan.groupBy || plan.groupBy.length === 0);
+
+  if (plan.aggregates && plan.aggregates.length > 32) {
+    throw new Error(
+      `Too many aggregate expressions: ${plan.aggregates.length} (max 32)`,
+    );
+  }
+
+  let isEmptyResult = opt.isAlwaysFalse === true;
+
+  if (opt.isAlwaysFalse && !isGlobalAgg) {
     const emptyEmitter = new BytecodeEmitter();
     emptyEmitter.emitUint8(OpCode.OP_HALT);
     const res = emptyEmitter.toByteArray();
@@ -2311,9 +2431,6 @@ export function compileQuery(
   if (workingPlan !== plan) {
     Object.assign(plan, workingPlan);
   }
-
-  const isJoinQuery =
-    plan.joinedTables !== undefined && plan.joinedTables.length > 0;
 
   const rootFilter =
     opt.rootFilter !== undefined ? opt.rootFilter : buildRootFilter(plan.filters);
@@ -2356,6 +2473,7 @@ export function compileQuery(
   // Join Order Preservation check for Table 0 (outer driving table)
   const canPreserve =
     isJoinQuery &&
+    !isAggQuery &&
     canJoinPreserveOrder(
       allTables[0],
       plan.joinedTables!,
@@ -2426,11 +2544,15 @@ export function compileQuery(
   // Short-circuit: top-level conjunction IN () can never match any row
   for (const f of topConjunctions) {
     if (f.type === "in" && !f.notIn && (!f.values || f.values.length === 0)) {
-      const emptyEmitter = new BytecodeEmitter();
-      emptyEmitter.emitUint8(OpCode.OP_HALT);
-      const res = emptyEmitter.toByteArray();
-      if (plan.outputColumns) (res as any).outputColumns = plan.outputColumns;
-      return res;
+      isEmptyResult = true;
+      if (!isGlobalAgg) {
+        const emptyEmitter = new BytecodeEmitter();
+        emptyEmitter.emitUint8(OpCode.OP_HALT);
+        const res = emptyEmitter.toByteArray();
+        if (plan.outputColumns) (res as any).outputColumns = plan.outputColumns;
+        return res;
+      }
+      break;
     }
   }
 
@@ -2522,7 +2644,7 @@ export function compileQuery(
       const regConst = i * 2 + 1;
       const resolved =
         typeof filter.value === "number" && filter.colName
-          ? resolveColumnAcrossTables(filter.colName, allTables)
+          ? resolveColumnAcrossTables(filter.colName, allTables, originalTables)
           : undefined;
       emitLoadConstant(emitter, regConst, filter.value, resolved?.col.type);
     }
@@ -2540,16 +2662,569 @@ export function compileQuery(
     emitter.emitInt32(plan.limit!);
   }
 
+  const emitJoinScan = (
+    startReg: number,
+    emitInnerBody: (ctx: {
+      joinNullFlags: JoinNullFlags | undefined;
+      scratchBaseReg: number;
+      innermostNextRowPatches: number[];
+      limitHaltPatches: number[];
+    }) => void,
+  ): {
+    joinedTableScans: {
+      tableIndex: number;
+      tableName: string;
+      scanType: "IndexScan" | "TableScan";
+      indexName?: string;
+    }[];
+  } => {
+    const N = allTables.length;
+    let curReg = startReg;
+    const regMatched: number[] = new Array(N);
+    const regNullRow: number[] = new Array(N);
+    const nullFlagRegs = new Map<number, number>();
+    for (let i = 1; i < N; i++) {
+      const joinPlan = plan.joinedTables![i - 1];
+      if (joinPlan.type === "left") {
+        regMatched[i] = curReg++;
+        regNullRow[i] = curReg++;
+        nullFlagRegs.set(i, regNullRow[i]);
+      }
+    }
+    const regJoinLeft = curReg++;
+    const regJoinLeftForLevel: number[] = new Array(N).fill(regJoinLeft);
+    for (let i = 1; i < N; i++) {
+      const jIdx = joinIndices[i];
+      if (jIdx && !jIdx.isUnique) {
+        regJoinLeftForLevel[i] = curReg++;
+      }
+    }
+    const regJoinRight = curReg++;
+    const regZero = curReg++;
+    const joinNullFlags: JoinNullFlags | undefined =
+      nullFlagRegs.size > 0 ? { nullFlagRegs, regZero } : undefined;
+
+    let regKey0 = -1;
+    if (table0Scan && indexCursor0 !== -1) {
+      if (table0Scan.compositeValue) {
+        regKey0 = curReg++;
+        if (curReg >= 64) throw new TooManyRegistersError(curReg);
+        emitter.emitUint8(OpCode.OP_LOAD_BLOB);
+        emitter.emitUint8(regKey0);
+        emitter.emitBytes(table0Scan.compositeValue);
+      } else if (table0Scan.filterIndex >= 0) {
+        regKey0 = table0Scan.filterIndex * 2 + 1;
+      } else {
+        // Synthetic range seek for ORDER BY index scan: load minimum possible value
+        regKey0 = curReg++;
+        if (curReg >= 64) throw new TooManyRegistersError(curReg);
+        const minVal = getMinKeyValueForType(table0Scan.keyType);
+        emitLoadConstant(emitter, regKey0, minVal, table0Scan.keyType);
+      }
+    }
+
+    if (curReg >= 64) {
+      throw new TooManyRegistersError(curReg);
+    }
+
+    // Initialize constant 0 register once for LEFT JOIN match / null-row checks
+    if (joinNullFlags) {
+      emitter.emitUint8(OpCode.OP_LOAD_INT);
+      emitter.emitUint8(regZero);
+      emitter.emitInt32(0);
+    }
+
+    // Open Cursors for all tables
+    for (let i = 0; i < N; i++) {
+      emitter.emitUint8(OpCode.OP_OPEN_CURSOR);
+      emitter.emitUint8(i);
+      emitter.emitUint32(allTables[i].rootPageId);
+    }
+
+    // Open Table 0 index cursor if table0Scan is active
+    if (table0Scan && indexCursor0 !== -1) {
+      emitter.emitUint8(OpCode.OP_OPEN_INDEX);
+      emitter.emitUint8(indexCursor0);
+      emitter.emitUint32(table0Scan.index.rootPageId);
+    }
+
+    // Open index cursors for accelerated joins
+    for (let i = 1; i < N; i++) {
+      const jIdx = joinIndices[i];
+      if (jIdx) {
+        emitter.emitUint8(OpCode.OP_OPEN_INDEX);
+        emitter.emitUint8(jIdx.indexCursor);
+        emitter.emitUint32(jIdx.index.rootPageId);
+      }
+    }
+
+    const rewindJumpPatches: number[] = new Array(N);
+    const loopStartPositions: number[] = new Array(N);
+    const bodyStartPositions: number[] = new Array(N);
+    const nextRowPatchesPerTable: number[][] = Array.from(
+      { length: N },
+      () => [],
+    );
+    const earlyEofPatchesPerTable: number[][] = Array.from(
+      { length: N },
+      () => [],
+    );
+    const nextRowEofPatches: number[] = new Array(N);
+    const limitHaltPatches: number[] = [];
+
+    // Outer table (Table 0) Seek or Rewind
+    if (table0Scan && indexCursor0 !== -1) {
+      if (table0Scan.scanType === "point") {
+        emitter.emitUint8(OpCode.OP_INDEX_SEEK_EQ);
+        emitter.emitUint8(indexCursor0);
+        emitter.emitUint8(0);
+        emitter.emitUint8(regKey0);
+        emitter.emitUint8(table0Scan.keyType);
+        rewindJumpPatches[0] = emitter.emitUint16(0);
+      } else {
+        emitter.emitUint8(OpCode.OP_INDEX_SEEK_GE);
+        emitter.emitUint8(indexCursor0);
+        emitter.emitUint8(0);
+        emitter.emitUint8(regKey0);
+        emitter.emitUint8(table0Scan.keyType);
+        rewindJumpPatches[0] = emitter.emitUint16(0);
+      }
+    } else {
+      emitter.emitUint8(OpCode.OP_REWIND);
+      emitter.emitUint8(0);
+      rewindJumpPatches[0] = emitter.emitUint16(0);
+    }
+
+    loopStartPositions[0] = emitter.currentOffset();
+
+    // Early filter pushdown for Table 0
+    if (pushedFilters[0] && pushedFilters[0].length > 0) {
+      const root0 = buildRootFilter(pushedFilters[0]);
+      emitFilterTree(
+        root0,
+        allTables[0],
+        emitter,
+        leafRegMap,
+        nextRowPatchesPerTable[0],
+        plan.udfNameMap,
+        allTables,
+        filterSetMap,
+        curReg,
+        undefined,
+        originalTables,
+      );
+    }
+
+    // Nested Joined Tables (1..N-1)
+    for (let i = 1; i < N; i++) {
+      const joinPlan = plan.joinedTables![i - 1];
+      const jIdx = joinIndices[i];
+
+      if (joinPlan.type === "left") {
+        emitter.emitUint8(OpCode.OP_LOAD_INT);
+        emitter.emitUint8(regMatched[i]);
+        emitter.emitInt32(0);
+        emitter.emitUint8(OpCode.OP_LOAD_INT);
+        emitter.emitUint8(regNullRow[i]);
+        emitter.emitInt32(0);
+      }
+
+      if (jIdx && jIdx.isUnique) {
+        // Point seek into unique index (guarded if outer table is a prior LEFT JOIN in null-row mode)
+        emitReadColumnGuarded(
+          emitter,
+          jIdx.outerCol.cursor,
+          jIdx.outerCol.colIdx,
+          regJoinLeft,
+          jIdx.outerCol.col.type,
+          joinNullFlags,
+        );
+
+        emitter.emitUint8(OpCode.OP_INDEX_SEEK_EQ);
+        emitter.emitUint8(jIdx.indexCursor);
+        emitter.emitUint8(i); // data cursor
+        emitter.emitUint8(regJoinLeft);
+        emitter.emitUint8(jIdx.outerCol.col.type);
+        rewindJumpPatches[i] = emitter.emitUint16(0); // If not found, jumps to eofPos of table i
+
+        loopStartPositions[i] = emitter.currentOffset();
+
+        if (
+          joinPlan.type === "inner" &&
+          pushedFilters[i] &&
+          pushedFilters[i].length > 0
+        ) {
+          const rootI = buildRootFilter(pushedFilters[i]);
+          emitFilterTree(
+            rootI,
+            allTables[i],
+            emitter,
+            leafRegMap,
+            nextRowPatchesPerTable[i],
+            plan.udfNameMap,
+            allTables,
+            filterSetMap,
+            curReg,
+            undefined,
+            originalTables,
+          );
+        }
+
+        if (joinPlan.type === "left") {
+          emitter.emitUint8(OpCode.OP_LOAD_INT);
+          emitter.emitUint8(regMatched[i]);
+          emitter.emitInt32(1);
+        }
+      } else if (jIdx && !jIdx.isUnique) {
+        const levelJoinLeft = regJoinLeftForLevel[i];
+        // Range seek into non-unique index (guarded if outer table is a prior LEFT JOIN in null-row mode)
+        emitReadColumnGuarded(
+          emitter,
+          jIdx.outerCol.cursor,
+          jIdx.outerCol.colIdx,
+          levelJoinLeft,
+          jIdx.outerCol.col.type,
+          joinNullFlags,
+        );
+
+        emitter.emitUint8(OpCode.OP_INDEX_SEEK_GE);
+        emitter.emitUint8(jIdx.indexCursor);
+        emitter.emitUint8(i); // data cursor
+        emitter.emitUint8(levelJoinLeft);
+        emitter.emitUint8(jIdx.outerCol.col.type);
+        rewindJumpPatches[i] = emitter.emitUint16(0); // If no entries >= key, jumps to eofPos
+
+        loopStartPositions[i] = emitter.currentOffset();
+
+        emitReadColumn(
+          emitter,
+          i,
+          jIdx.innerCol.colIdx,
+          regJoinRight,
+          jIdx.innerCol.col.type,
+        );
+
+        emitter.emitUint8(OpCode.OP_EQ);
+        emitter.emitUint8(levelJoinLeft);
+        emitter.emitUint8(regJoinRight);
+        const condMatchPatch = emitter.emitUint16(0);
+
+        // Mismatch: we scanned past all duplicates for this key! Jump directly to eofPos
+        emitter.emitUint8(OpCode.OP_JUMP);
+        earlyEofPatchesPerTable[i].push(emitter.emitUint16(0));
+
+        // Match
+        emitter.patchUint16(condMatchPatch, emitter.currentOffset());
+
+        if (
+          joinPlan.type === "inner" &&
+          pushedFilters[i] &&
+          pushedFilters[i].length > 0
+        ) {
+          const rootI = buildRootFilter(pushedFilters[i]);
+          emitFilterTree(
+            rootI,
+            allTables[i],
+            emitter,
+            leafRegMap,
+            nextRowPatchesPerTable[i],
+            plan.udfNameMap,
+            allTables,
+            filterSetMap,
+            curReg,
+            undefined,
+            originalTables,
+          );
+        }
+
+        if (joinPlan.type === "left") {
+          emitter.emitUint8(OpCode.OP_LOAD_INT);
+          emitter.emitUint8(regMatched[i]);
+          emitter.emitInt32(1);
+        }
+      } else {
+        // Cartesian Fallback
+        emitter.emitUint8(OpCode.OP_REWIND);
+        emitter.emitUint8(i);
+        rewindJumpPatches[i] = emitter.emitUint16(0);
+
+        loopStartPositions[i] = emitter.currentOffset();
+
+        const resolvedLeft = resolveColumnAcrossTables(
+          joinPlan.leftCol,
+          allTables,
+          originalTables,
+        );
+        if (!resolvedLeft) {
+          throw new Error(
+            `Join column "${joinPlan.leftCol}" not found in tables`,
+          );
+        }
+        const resolvedRight = resolveColumnAcrossTables(
+          joinPlan.rightCol,
+          allTables,
+          originalTables,
+        );
+        if (!resolvedRight) {
+          throw new Error(
+            `Join column "${joinPlan.rightCol}" not found in tables`,
+          );
+        }
+
+        emitReadColumnGuarded(
+          emitter,
+          resolvedLeft.cursor,
+          resolvedLeft.colIdx,
+          regJoinLeft,
+          resolvedLeft.col.type,
+          joinNullFlags,
+        );
+        emitReadColumnGuarded(
+          emitter,
+          resolvedRight.cursor,
+          resolvedRight.colIdx,
+          regJoinRight,
+          resolvedRight.col.type,
+          joinNullFlags,
+        );
+
+        let cmpOp: OpCode;
+        switch (joinPlan.op) {
+          case "=":
+            cmpOp = OpCode.OP_EQ;
+            break;
+          case "!=":
+            cmpOp = OpCode.OP_NE;
+            break;
+          case ">":
+            cmpOp = OpCode.OP_GT;
+            break;
+          case ">=":
+            cmpOp = OpCode.OP_GE;
+            break;
+          case "<":
+            cmpOp = OpCode.OP_LT;
+            break;
+          case "<=":
+            cmpOp = OpCode.OP_LE;
+            break;
+          default:
+            cmpOp = OpCode.OP_EQ;
+        }
+
+        emitter.emitUint8(cmpOp);
+        emitter.emitUint8(regJoinLeft);
+        emitter.emitUint8(regJoinRight);
+        const condMatchPatch = emitter.emitUint16(0);
+
+        // Mismatch: jump to nextRow for table i
+        emitter.emitUint8(OpCode.OP_JUMP);
+        nextRowPatchesPerTable[i].push(emitter.emitUint16(0));
+
+        // Match
+        emitter.patchUint16(condMatchPatch, emitter.currentOffset());
+
+        if (
+          joinPlan.type === "inner" &&
+          pushedFilters[i] &&
+          pushedFilters[i].length > 0
+        ) {
+          const rootI = buildRootFilter(pushedFilters[i]);
+          emitFilterTree(
+            rootI,
+            allTables[i],
+            emitter,
+            leafRegMap,
+            nextRowPatchesPerTable[i],
+            plan.udfNameMap,
+            allTables,
+            filterSetMap,
+            curReg,
+            undefined,
+            originalTables,
+          );
+        }
+
+        if (joinPlan.type === "left") {
+          emitter.emitUint8(OpCode.OP_LOAD_INT);
+          emitter.emitUint8(regMatched[i]);
+          emitter.emitInt32(1);
+        }
+      }
+
+      // Entry point into downstream join loops (i+1..N-1) and final WHERE/SELECT.
+      // When a LEFT JOIN has 0 matches, we set regNullRow[i] = 1 and jump here so all
+      // downstream joins (INNER or LEFT) and final filters/projections execute normally!
+      bodyStartPositions[i] = emitter.currentOffset();
+    }
+
+    // Innermost: remaining WHERE filters (honoring LEFT JOIN null-row flags)
+    emitFilterTree(
+      rootRemainingFilter,
+      table,
+      emitter,
+      leafRegMap,
+      nextRowPatchesPerTable[N - 1],
+      plan.udfNameMap,
+      allTables,
+      filterSetMap,
+      curReg,
+      joinNullFlags,
+      originalTables,
+    );
+
+    emitInnerBody({
+      joinNullFlags,
+      scratchBaseReg: curReg,
+      innermostNextRowPatches: nextRowPatchesPerTable[N - 1],
+      limitHaltPatches,
+    });
+
+    // Close loops from innermost to outermost
+    for (let i = N - 1; i >= 1; i--) {
+      const nextRowPos = emitter.currentOffset();
+      for (const patch of nextRowPatchesPerTable[i]) {
+        emitter.patchUint16(patch, nextRowPos);
+      }
+
+      const joinPlan = plan.joinedTables![i - 1];
+      let exitNullRowPassPatch = -1;
+      if (joinPlan.type === "left") {
+        // If we are finishing the synthetic NULL-row pass (regNullRow[i] !== 0),
+        // exit this join loop immediately without advancing cursor i.
+        emitter.emitUint8(OpCode.OP_EQ);
+        emitter.emitUint8(regNullRow[i]);
+        emitter.emitUint8(regZero);
+        const advanceRealPatch = emitter.emitUint16(0);
+
+        emitter.emitUint8(OpCode.OP_JUMP);
+        exitNullRowPassPatch = emitter.emitUint16(0);
+
+        emitter.patchUint16(advanceRealPatch, emitter.currentOffset());
+      }
+
+      const jIdx = joinIndices[i];
+      if (jIdx && jIdx.isUnique) {
+        // Point seek: at most 1 match
+        const eofPos = emitter.currentOffset();
+        emitter.patchUint16(rewindJumpPatches[i], eofPos);
+      } else if (jIdx && !jIdx.isUnique) {
+        // Non-unique index: advance index cursor to next entry
+        emitter.emitUint8(OpCode.OP_INDEX_NEXT);
+        emitter.emitUint8(jIdx.indexCursor);
+        emitter.emitUint8(i); // data cursor
+        nextRowEofPatches[i] = emitter.emitUint16(0);
+
+        emitter.emitUint8(OpCode.OP_JUMP);
+        emitter.emitUint16(loopStartPositions[i]);
+
+        const eofPos = emitter.currentOffset();
+        emitter.patchUint16(rewindJumpPatches[i], eofPos);
+        emitter.patchUint16(nextRowEofPatches[i], eofPos);
+        for (const patch of earlyEofPatchesPerTable[i]) {
+          emitter.patchUint16(patch, eofPos);
+        }
+      } else {
+        // Cartesian fallback: OP_NEXT_ROW
+        emitter.emitUint8(OpCode.OP_NEXT_ROW);
+        emitter.emitUint8(i);
+        nextRowEofPatches[i] = emitter.emitUint16(0);
+
+        emitter.emitUint8(OpCode.OP_JUMP);
+        emitter.emitUint16(loopStartPositions[i]);
+
+        const eofPos = emitter.currentOffset();
+        emitter.patchUint16(rewindJumpPatches[i], eofPos);
+        emitter.patchUint16(nextRowEofPatches[i], eofPos);
+        for (const patch of earlyEofPatchesPerTable[i]) {
+          emitter.patchUint16(patch, eofPos);
+        }
+      }
+
+      if (joinPlan.type === "left") {
+        // If cursor i had 0 matches, perform a single synthetic NULL-row pass through
+        // bodyStartPositions[i] (which runs all downstream joins, WHERE, and SELECT).
+        emitter.emitUint8(OpCode.OP_EQ);
+        emitter.emitUint8(regMatched[i]);
+        emitter.emitUint8(regZero);
+        const enterNullRowPatch = emitter.emitUint16(0);
+
+        emitter.emitUint8(OpCode.OP_JUMP);
+        const skipNullRowPatch = emitter.emitUint16(0);
+
+        emitter.patchUint16(enterNullRowPatch, emitter.currentOffset());
+        emitter.emitUint8(OpCode.OP_LOAD_INT);
+        emitter.emitUint8(regMatched[i]);
+        emitter.emitInt32(1);
+        emitter.emitUint8(OpCode.OP_LOAD_INT);
+        emitter.emitUint8(regNullRow[i]);
+        emitter.emitInt32(1);
+        emitter.emitUint8(OpCode.OP_JUMP);
+        emitter.emitUint16(bodyStartPositions[i]);
+
+        const afterLoopPos = emitter.currentOffset();
+        emitter.patchUint16(skipNullRowPatch, afterLoopPos);
+        if (exitNullRowPassPatch !== -1) {
+          emitter.patchUint16(exitNullRowPassPatch, afterLoopPos);
+        }
+      }
+    }
+
+    const nextRowPos0 = emitter.currentOffset();
+    for (const patch of nextRowPatchesPerTable[0]) {
+      emitter.patchUint16(patch, nextRowPos0);
+    }
+
+    if (table0Scan && indexCursor0 !== -1) {
+      if (table0Scan.scanType === "point") {
+        emitter.emitUint8(OpCode.OP_JUMP);
+        nextRowEofPatches[0] = emitter.emitUint16(0);
+      } else {
+        emitter.emitUint8(OpCode.OP_INDEX_NEXT);
+        emitter.emitUint8(indexCursor0);
+        emitter.emitUint8(0);
+        nextRowEofPatches[0] = emitter.emitUint16(0);
+
+        emitter.emitUint8(OpCode.OP_JUMP);
+        emitter.emitUint16(loopStartPositions[0]);
+      }
+    } else {
+      emitter.emitUint8(OpCode.OP_NEXT_ROW);
+      emitter.emitUint8(0);
+      nextRowEofPatches[0] = emitter.emitUint16(0);
+
+      emitter.emitUint8(OpCode.OP_JUMP);
+      emitter.emitUint16(loopStartPositions[0]);
+    }
+
+    const eofPos0 = emitter.currentOffset();
+    emitter.patchUint16(rewindJumpPatches[0], eofPos0);
+    emitter.patchUint16(nextRowEofPatches[0], eofPos0);
+    for (const patch of limitHaltPatches) {
+      emitter.patchUint16(patch, eofPos0);
+    }
+
+    const joinedTableScans = plan.joinedTables!.map((j, idx) => {
+      const tableIdx = idx + 1;
+      const cand = joinIndices[tableIdx];
+      return {
+        tableIndex: tableIdx,
+        tableName: j.table.name,
+        scanType: cand ? ("IndexScan" as const) : ("TableScan" as const),
+        indexName: cand ? cand.index.name : undefined,
+      };
+    });
+
+    return { joinedTableScans };
+  };
+
   // Case 1: In-Arena Hash Aggregation (GROUP BY / Aggregates)
-  if (
-    (plan.aggregates && plan.aggregates.length > 0) ||
-    (plan.groupBy && plan.groupBy.length > 0)
-  ) {
+  if (isAggQuery) {
     const G = plan.groupBy?.length ?? 0;
     const aggregates = plan.aggregates ?? [];
     const A = aggregates.length;
 
-    // Determine output columns
+    // Determine output columns (use userSelectExprs so planner-injected defaults never affect names)
     const outputColumns: ColumnMeta[] = [];
     for (const gItem of plan.groupBy ?? []) {
       const gColName =
@@ -2558,15 +3233,31 @@ export function compileQuery(
           : (gItem.colName ??
             (gItem.expr ? deriveDefaultAlias(gItem.expr) : "group_key"));
 
-      const matchingSelect = plan.selectExprs?.find((s) => {
-        if (s.alias === gColName) return true;
+      const matchingSelect = userSelectExprs?.find((s) => {
+        if (s.alias.toLowerCase() === gColName.toLowerCase()) return true;
         if (typeof gItem === "object" && gItem.expr) {
-          return JSON.stringify(s.expr) === JSON.stringify(gItem.expr);
+          return exprsEqualNormalized(
+            s.expr,
+            gItem.expr,
+            allTables,
+            originalTables,
+          );
+        }
+        if (
+          s.expr.type === "col" &&
+          columnsMatch(s.expr.name, gColName, allTables, originalTables)
+        ) {
+          return true;
         }
         if (typeof gItem === "string" && gItem.includes("(")) {
           try {
             const parsed = parseExpression(gItem);
-            return JSON.stringify(s.expr) === JSON.stringify(parsed);
+            return exprsEqualNormalized(
+              s.expr,
+              parsed,
+              allTables,
+              originalTables,
+            );
           } catch {
             return false;
           }
@@ -2575,15 +3266,72 @@ export function compileQuery(
       });
 
       const finalColName = matchingSelect?.alias ?? gColName;
-      const col = table.columns.find(
-        (c) => c.name === gColName || c.name === finalColName,
-      );
-      if (col) {
-        outputColumns.push({ ...col, name: finalColName });
+      let resolvedCol: ResolvedColumn | null = null;
+      let inferredType: DataType | null = null;
+
+      if (typeof gItem === "object" && gItem.expr) {
+        if (gItem.expr.type === "col") {
+          resolvedCol = resolveColumnAcrossTables(
+            gItem.expr.name,
+            allTables,
+            originalTables,
+          );
+        } else {
+          inferredType = inferExprType(
+            gItem.expr,
+            table,
+            plan.udfDefs,
+            allTables,
+            originalTables,
+          );
+        }
+      } else if (matchingSelect?.expr) {
+        if (matchingSelect.expr.type === "col") {
+          resolvedCol = resolveColumnAcrossTables(
+            matchingSelect.expr.name,
+            allTables,
+            originalTables,
+          );
+        } else {
+          inferredType = inferExprType(
+            matchingSelect.expr,
+            table,
+            plan.udfDefs,
+            allTables,
+            originalTables,
+          );
+        }
+      }
+
+      if (!resolvedCol && inferredType === null) {
+        resolvedCol =
+          resolveColumnAcrossTables(gColName, allTables, originalTables) ??
+          resolveColumnAcrossTables(finalColName, allTables, originalTables);
+      }
+
+      if (
+        !resolvedCol &&
+        inferredType === null &&
+        typeof gItem === "string" &&
+        gItem.includes("(")
+      ) {
+        try {
+          inferredType = inferExprType(
+            parseExpression(gItem),
+            table,
+            plan.udfDefs,
+            allTables,
+            originalTables,
+          );
+        } catch {}
+      }
+
+      if (resolvedCol) {
+        outputColumns.push({ ...resolvedCol.col, name: finalColName });
       } else {
         outputColumns.push({
           name: finalColName,
-          type: DataType.TEXT,
+          type: inferredType ?? DataType.TEXT,
           flags: ColumnFlag.NONE,
           colOffset: 0,
         });
@@ -2622,178 +3370,305 @@ export function compileQuery(
     emitter.emitUint8(G);
     emitter.emitUint8(0);
 
-    // Open Cursor
-    emitter.emitUint8(OpCode.OP_OPEN_CURSOR);
-    emitter.emitUint8(0);
-    emitter.emitUint32(table.rootPageId);
+    const emitAggBody = (
+      joinNullFlags: JoinNullFlags | undefined,
+      scratchBaseReg: number,
+    ): void => {
+      // Extract group keys into registers
+      if (plan.groupBy) {
+        for (let k = 0; k < plan.groupBy.length; k++) {
+          const gItem = plan.groupBy[k];
+          const targetReg = groupKeyStartReg + k;
+          const allocReg = createRegAllocator(scratchBaseReg);
 
-    // Rewind Cursor
-    emitter.emitUint8(OpCode.OP_REWIND);
-    emitter.emitUint8(0);
-    const rewindJumpPatch = emitter.emitUint16(0);
-
-    // Table scan loop
-    const loopStartPos = emitter.currentOffset();
-    const nextRowPatches: number[] = [];
-
-    emitFilterTree(
-      rootFilter,
-      table,
-      emitter,
-      leafRegMap,
-      nextRowPatches,
-      plan.udfNameMap,
-      undefined,
-      filterSetMap,
-      totalRegs,
-    );
-
-    // Extract group keys into registers
-    if (plan.groupBy) {
-      for (let k = 0; k < plan.groupBy.length; k++) {
-        const gItem = plan.groupBy[k];
-        const targetReg = groupKeyStartReg + k;
-        let tempReg = Math.max(totalRegs + 4, 40);
-        const allocReg = () => {
-          if (tempReg >= 64) throw new TooManyRegistersError(tempReg);
-          return tempReg++;
-        };
-
-        if (typeof gItem === "object" && gItem.expr) {
-          emitExpression(
-            gItem.expr,
-            table,
-            emitter,
-            0,
-            targetReg,
-            allocReg,
-            plan.udfNameMap,
-          );
-        } else {
-          const colName = typeof gItem === "string" ? gItem : gItem.colName!;
-          const aliasExpr = plan.selectExprs?.find(
-            (s) => s.alias === colName,
-          )?.expr;
-          if (aliasExpr) {
-            emitExpression(
-              aliasExpr,
-              table,
-              emitter,
-              0,
-              targetReg,
-              allocReg,
-              plan.udfNameMap,
-            );
-          } else {
-            const colIdx = table.columns.findIndex((c) => c.name === colName);
-            if (colIdx !== -1) {
-              const col = table.columns[colIdx];
-              emitReadColumn(emitter, 0, colIdx, targetReg, col.type);
+          if (typeof gItem === "object" && gItem.expr) {
+            if (gItem.expr.type === "col") {
+              const resolved = resolveColumnAcrossTables(
+                gItem.expr.name,
+                allTables,
+                originalTables,
+              );
+              if (!resolved) {
+                throw new Error(
+                  isJoinQuery
+                    ? `Grouping column "${gItem.expr.name}" not found in tables`
+                    : `Grouping column "${gItem.expr.name}" not found in table "${table.name}"`,
+                );
+              }
+              emitReadColumnGuarded(
+                emitter,
+                resolved.cursor,
+                resolved.colIdx,
+                targetReg,
+                resolved.col.type,
+                joinNullFlags,
+              );
             } else {
-              try {
-                const parsed = parseExpression(colName);
+              emitExpression(
+                gItem.expr,
+                table,
+                emitter,
+                0,
+                targetReg,
+                allocReg,
+                plan.udfNameMap,
+                undefined,
+                allTables,
+                joinNullFlags,
+                originalTables,
+              );
+            }
+          } else {
+            const colName = typeof gItem === "string" ? gItem : gItem.colName!;
+            const aliasExpr = userSelectExprs?.find(
+              (s) => s.alias.toLowerCase() === colName.toLowerCase(),
+            )?.expr;
+            if (aliasExpr) {
+              if (aliasExpr.type === "col") {
+                const resolved = resolveColumnAcrossTables(
+                  aliasExpr.name,
+                  allTables,
+                  originalTables,
+                );
+                if (!resolved) {
+                  throw new Error(
+                    isJoinQuery
+                      ? `Grouping column "${aliasExpr.name}" not found in tables`
+                      : `Grouping column "${aliasExpr.name}" not found in table "${table.name}"`,
+                  );
+                }
+                emitReadColumnGuarded(
+                  emitter,
+                  resolved.cursor,
+                  resolved.colIdx,
+                  targetReg,
+                  resolved.col.type,
+                  joinNullFlags,
+                );
+              } else {
                 emitExpression(
-                  parsed,
+                  aliasExpr,
                   table,
                   emitter,
                   0,
                   targetReg,
                   allocReg,
                   plan.udfNameMap,
+                  undefined,
+                  allTables,
+                  joinNullFlags,
+                  originalTables,
                 );
-              } catch {
-                throw new Error(
-                  `Grouping column "${colName}" not found in table "${table.name}"`,
+              }
+            } else {
+              const resolved = resolveColumnAcrossTables(
+                colName,
+                allTables,
+                originalTables,
+              );
+              if (resolved) {
+                emitReadColumnGuarded(
+                  emitter,
+                  resolved.cursor,
+                  resolved.colIdx,
+                  targetReg,
+                  resolved.col.type,
+                  joinNullFlags,
                 );
+              } else {
+                try {
+                  const parsed = parseExpression(colName);
+                  emitExpression(
+                    parsed,
+                    table,
+                    emitter,
+                    0,
+                    targetReg,
+                    allocReg,
+                    plan.udfNameMap,
+                    undefined,
+                    allTables,
+                    joinNullFlags,
+                    originalTables,
+                  );
+                } catch {
+                  throw new Error(
+                    isJoinQuery
+                      ? `Grouping column "${colName}" not found in tables`
+                      : `Grouping column "${colName}" not found in table "${table.name}"`,
+                  );
+                }
               }
             }
           }
         }
       }
-    }
 
-    // If grouping without any aggregate functions, perform a COUNT step to register the group keys in the hash table
-    if (A === 0 && G > 0) {
-      emitter.emitUint8(OpCode.OP_AGG_STEP);
-      emitter.emitUint8(0);
-      emitter.emitUint8(groupKeyStartReg);
-      emitter.emitUint8(G);
-      emitter.emitUint8(255);
-      emitter.emitUint8(0);
-    }
-
-    // Step each aggregate expression into its own dedicated accumulator slot (j = 0..A-1)
-    for (let j = 0; j < aggregates.length; j++) {
-      const agg = aggregates[j];
-      let baseFuncId = 0;
-      if (agg.func === "count") {
-        baseFuncId = 0;
-      } else if (agg.func === "sum") {
-        baseFuncId = 1;
-      } else if (agg.func === "avg") {
-        baseFuncId = 2;
-      } else if (agg.func === "min") {
-        baseFuncId = 3;
-      } else if (agg.func === "max") {
-        baseFuncId = 4;
+      // If grouping without any aggregate functions, perform a COUNT step to register the group keys in the hash table
+      if (A === 0 && G > 0) {
+        emitter.emitUint8(OpCode.OP_AGG_STEP);
+        emitter.emitUint8(0);
+        emitter.emitUint8(groupKeyStartReg);
+        emitter.emitUint8(G);
+        emitter.emitUint8(255);
+        emitter.emitUint8(0);
       }
 
-      let valReg = 255;
-      if (agg.colName && agg.colName !== "*") {
-        const colIdx = table.columns.findIndex((c) => c.name === agg.colName);
-        if (colIdx !== -1) {
-          const col = table.columns[colIdx];
-          valReg = aggValStartReg;
-          emitReadColumn(emitter, 0, colIdx, valReg, col.type);
-        } else {
-          try {
-            const parsed = parseExpression(agg.colName);
-            let tempAggReg = Math.max(totalRegs + 4, 40);
-            const allocAggReg = () => {
-              if (tempAggReg >= 64) throw new TooManyRegistersError(tempAggReg);
-              return tempAggReg++;
-            };
-            valReg = aggValStartReg;
-            emitExpression(
-              parsed,
-              table,
-              emitter,
-              0,
-              valReg,
-              allocAggReg,
-              plan.udfNameMap,
-            );
-          } catch {}
+      // Step each aggregate expression into its own dedicated accumulator slot (j = 0..A-1)
+      for (let j = 0; j < aggregates.length; j++) {
+        const agg = aggregates[j];
+        let baseFuncId = 0;
+        if (agg.func === "count") {
+          baseFuncId = 0;
+        } else if (agg.func === "sum") {
+          baseFuncId = 1;
+        } else if (agg.func === "avg") {
+          baseFuncId = 2;
+        } else if (agg.func === "min") {
+          baseFuncId = 3;
+        } else if (agg.func === "max") {
+          baseFuncId = 4;
         }
+
+        let valReg = 255;
+        if (agg.expr) {
+          const allocAggReg = createRegAllocator(scratchBaseReg);
+          valReg = aggValStartReg;
+          emitExpression(
+            agg.expr,
+            table,
+            emitter,
+            0,
+            valReg,
+            allocAggReg,
+            plan.udfNameMap,
+            undefined,
+            allTables,
+            joinNullFlags,
+            originalTables,
+          );
+        } else if (agg.colName && agg.colName !== "*") {
+          const resolved = resolveColumnAcrossTables(
+            agg.colName,
+            allTables,
+            originalTables,
+          );
+          if (resolved) {
+            valReg = aggValStartReg;
+            emitReadColumnGuarded(
+              emitter,
+              resolved.cursor,
+              resolved.colIdx,
+              valReg,
+              resolved.col.type,
+              joinNullFlags,
+            );
+          } else {
+            try {
+              const parsed = parseExpression(agg.colName);
+              const allocAggReg = createRegAllocator(scratchBaseReg);
+              valReg = aggValStartReg;
+              emitExpression(
+                parsed,
+                table,
+                emitter,
+                0,
+                valReg,
+                allocAggReg,
+                plan.udfNameMap,
+                undefined,
+                allTables,
+                joinNullFlags,
+                originalTables,
+              );
+            } catch {
+              throw new Error(
+                isJoinQuery
+                  ? `Aggregate column "${agg.colName}" not found in tables`
+                  : `Aggregate column "${agg.colName}" not found in table "${table.name}"`,
+              );
+            }
+          }
+        }
+
+        emitter.emitUint8(OpCode.OP_AGG_STEP);
+        emitter.emitUint8(0);
+        emitter.emitUint8(groupKeyStartReg);
+        emitter.emitUint8(G);
+        emitter.emitUint8(valReg);
+        emitter.emitUint8((j << 3) | baseFuncId);
+      }
+    };
+
+    let joinedTableScans:
+      | {
+          tableIndex: number;
+          tableName: string;
+          scanType: "IndexScan" | "TableScan";
+          indexName?: string;
+        }[]
+      | undefined;
+
+    if (isEmptyResult) {
+      // Global aggregate (G === 0) on an always-empty predicate:
+      // skip table/join scan completely and emit the pre-initialized empty bucket.
+      joinedTableScans = undefined;
+    } else if (isJoinQuery) {
+      ({ joinedTableScans } = emitJoinScan(
+        totalRegs,
+        ({ joinNullFlags, scratchBaseReg }) => {
+          emitAggBody(joinNullFlags, scratchBaseReg);
+        },
+      ));
+    } else {
+      // Open Cursor
+      emitter.emitUint8(OpCode.OP_OPEN_CURSOR);
+      emitter.emitUint8(0);
+      emitter.emitUint32(table.rootPageId);
+
+      // Rewind Cursor
+      emitter.emitUint8(OpCode.OP_REWIND);
+      emitter.emitUint8(0);
+      const rewindJumpPatch = emitter.emitUint16(0);
+
+      // Table scan loop
+      const loopStartPos = emitter.currentOffset();
+      const nextRowPatches: number[] = [];
+
+      emitFilterTree(
+        rootFilter,
+        table,
+        emitter,
+        leafRegMap,
+        nextRowPatches,
+        plan.udfNameMap,
+        undefined,
+        filterSetMap,
+        totalRegs,
+      );
+
+      emitAggBody(undefined, Math.max(totalRegs + 4, 40));
+
+      // next_row_label
+      const nextRowPos = emitter.currentOffset();
+      for (const patch of nextRowPatches) {
+        emitter.patchUint16(patch, nextRowPos);
       }
 
-      emitter.emitUint8(OpCode.OP_AGG_STEP);
+      // Advance cursor
+      emitter.emitUint8(OpCode.OP_NEXT_ROW);
       emitter.emitUint8(0);
-      emitter.emitUint8(groupKeyStartReg);
-      emitter.emitUint8(G);
-      emitter.emitUint8(valReg);
-      emitter.emitUint8((j << 3) | baseFuncId);
+      const nextRowEofPatch = emitter.emitUint16(0);
+
+      // Loop back
+      emitter.emitUint8(OpCode.OP_JUMP);
+      emitter.emitUint16(loopStartPos);
+
+      // EOF: table scan completed
+      const eofPos = emitter.currentOffset();
+      emitter.patchUint16(rewindJumpPatch, eofPos);
+      emitter.patchUint16(nextRowEofPatch, eofPos);
     }
-
-    // next_row_label
-    const nextRowPos = emitter.currentOffset();
-    for (const patch of nextRowPatches) {
-      emitter.patchUint16(patch, nextRowPos);
-    }
-
-    // Advance cursor
-    emitter.emitUint8(OpCode.OP_NEXT_ROW);
-    emitter.emitUint8(0);
-    const nextRowEofPatch = emitter.emitUint16(0);
-
-    // Loop back
-    emitter.emitUint8(OpCode.OP_JUMP);
-    emitter.emitUint16(loopStartPos);
-
-    // EOF: table scan completed
-    const eofPos = emitter.currentOffset();
-    emitter.patchUint16(rewindJumpPatch, eofPos);
-    emitter.patchUint16(nextRowEofPatch, eofPos);
 
     // Aggregate emit loop
     const aggEmitLoopPos = emitter.currentOffset();
@@ -2849,35 +3724,64 @@ export function compileQuery(
         const aggReg = finalAggStartReg + j;
 
         if (name) {
-          if (agg.alias && agg.alias === name) return aggReg;
+          const nameLower = name.toLowerCase();
+          if (agg.alias && agg.alias.toLowerCase() === nameLower) return aggReg;
           const defaultName = agg.colName
             ? `${agg.func}_${agg.colName}`
             : agg.func;
-          if (defaultName === name) return aggReg;
+          if (defaultName.toLowerCase() === nameLower) return aggReg;
+          if (agg.colName && agg.colName.includes(".")) {
+            const shortCol = agg.colName.slice(
+              agg.colName.lastIndexOf(".") + 1,
+            );
+            if (`${agg.func}_${shortCol}`.toLowerCase() === nameLower)
+              return aggReg;
+          }
           const sig = `${agg.func}(${agg.colName ?? "*"})`;
-          if (sig === name.replace(/\s+/g, "")) return aggReg;
-          if (agg.func === name) return aggReg;
+          if (sig.toLowerCase() === nameLower.replace(/\s+/g, "")) return aggReg;
+          if (agg.func.toLowerCase() === nameLower) return aggReg;
         }
 
         if (expr && expr.type === "fn") {
           const fnName = expr.name.toLowerCase();
           if (agg.func === fnName) {
+            const arg0 = expr.args[0];
+            const argCol =
+              arg0 && arg0.type === "col" ? arg0.name : undefined;
             if (fnName === "count") {
-              const arg0 = expr.args[0];
-              const argCol =
-                arg0 && arg0.type === "col" ? arg0.name : undefined;
+              const isArgWildcard = argCol === undefined || argCol === "*";
+              const isAggWildcard =
+                agg.colName === undefined || agg.colName === "*";
+              if (isArgWildcard && isAggWildcard && !agg.expr) {
+                return aggReg;
+              }
               if (
-                agg.colName === undefined ||
-                agg.colName === "*" ||
-                agg.colName === argCol
+                !isArgWildcard &&
+                !isAggWildcard &&
+                columnsMatch(agg.colName!, argCol!, allTables, originalTables)
+              ) {
+                return aggReg;
+              }
+              if (
+                arg0 &&
+                agg.expr &&
+                exprsEqualNormalized(arg0, agg.expr, allTables, originalTables)
               ) {
                 return aggReg;
               }
             } else {
-              const arg0 = expr.args[0];
-              const argCol =
-                arg0 && arg0.type === "col" ? arg0.name : undefined;
-              if (agg.colName === argCol) {
+              if (
+                arg0 &&
+                agg.expr &&
+                exprsEqualNormalized(arg0, agg.expr, allTables, originalTables)
+              ) {
+                return aggReg;
+              }
+              if (
+                agg.colName &&
+                argCol &&
+                columnsMatch(agg.colName, argCol, allTables, originalTables)
+              ) {
                 return aggReg;
               }
             }
@@ -2894,40 +3798,101 @@ export function compileQuery(
           const gExpr = typeof gItem === "object" ? gItem.expr : undefined;
 
           if (name) {
-            if (gColName === name) return gReg;
-            if (gExpr && deriveDefaultAlias(gExpr) === name) return gReg;
-            const selectAlias = plan.selectExprs?.find((s) => s.alias === name);
+            const nameLower = name.toLowerCase();
+            if (
+              gColName &&
+              columnsMatch(gColName, name, allTables, originalTables)
+            ) {
+              return gReg;
+            }
+            if (
+              gExpr &&
+              gExpr.type === "col" &&
+              columnsMatch(gExpr.name, name, allTables, originalTables)
+            ) {
+              return gReg;
+            }
+            if (gExpr && deriveDefaultAlias(gExpr).toLowerCase() === nameLower) {
+              return gReg;
+            }
+            const selectAlias = userSelectExprs?.find(
+              (s) => s.alias.toLowerCase() === nameLower,
+            );
             if (selectAlias) {
-              if (gColName === selectAlias.alias) return gReg;
+              if (
+                gColName &&
+                gColName.toLowerCase() === selectAlias.alias.toLowerCase()
+              ) {
+                return gReg;
+              }
+              if (
+                selectAlias.expr.type === "col" &&
+                gColName !== undefined &&
+                columnsMatch(
+                  selectAlias.expr.name,
+                  gColName,
+                  allTables,
+                  originalTables,
+                )
+              ) {
+                return gReg;
+              }
               if (
                 gExpr &&
-                JSON.stringify(gExpr) === JSON.stringify(selectAlias.expr)
-              )
+                exprsEqualNormalized(
+                  gExpr,
+                  selectAlias.expr,
+                  allTables,
+                  originalTables,
+                )
+              ) {
                 return gReg;
+              }
               if (typeof gItem === "string" && gItem.includes("(")) {
                 try {
                   const parsed = parseExpression(gItem);
                   if (
-                    JSON.stringify(parsed) === JSON.stringify(selectAlias.expr)
-                  )
+                    exprsEqualNormalized(
+                      parsed,
+                      selectAlias.expr,
+                      allTables,
+                      originalTables,
+                    )
+                  ) {
                     return gReg;
+                  }
                 } catch {}
               }
             }
           }
 
           if (expr) {
-            if (gExpr && JSON.stringify(gExpr) === JSON.stringify(expr)) {
+            if (
+              gExpr &&
+              exprsEqualNormalized(gExpr, expr, allTables, originalTables)
+            ) {
               return gReg;
             }
-            if (expr.type === "col" && gColName === expr.name) {
+            if (
+              expr.type === "col" &&
+              gColName &&
+              columnsMatch(gColName, expr.name, allTables, originalTables)
+            ) {
               return gReg;
             }
             if (typeof gItem === "string" && gItem.includes("(")) {
               try {
                 const parsed = parseExpression(gItem);
-                if (JSON.stringify(parsed) === JSON.stringify(expr))
+                if (
+                  exprsEqualNormalized(
+                    parsed,
+                    expr,
+                    allTables,
+                    originalTables,
+                  )
+                ) {
                   return gReg;
+                }
               } catch {}
             }
           }
@@ -2947,11 +3912,7 @@ export function compileQuery(
       }
 
       const failPatches: number[] = [];
-      let tempHavingReg = Math.max(totalRegs + 4, 40);
-      const allocHavingReg = () => {
-        if (tempHavingReg >= 64) throw new TooManyRegistersError(tempHavingReg);
-        return tempHavingReg++;
-      };
+      const allocHavingReg = createRegAllocator(totalRegs);
 
       emitHavingTree(
         rootHaving,
@@ -2968,7 +3929,8 @@ export function compileQuery(
       }
     }
 
-    if (hasOffset) {
+    const hasAggOrderBy = plan.orderBy !== undefined && plan.orderBy.length > 0;
+    if (hasOffset && !hasAggOrderBy) {
       emitter.emitUint8(OpCode.OP_OFFSET);
       emitter.emitUint8(regOffset);
       emitter.emitUint16(aggEmitLoopPos);
@@ -2979,7 +3941,7 @@ export function compileQuery(
     emitter.emitUint8(outGroupKeyReg);
     emitter.emitUint8(G + A);
 
-    if (hasLimit) {
+    if (hasLimit && !hasAggOrderBy) {
       emitter.emitUint8(OpCode.OP_LIMIT);
       emitter.emitUint8(regLimit);
       emitter.emitUint16(aggHaltPos);
@@ -2990,6 +3952,19 @@ export function compileQuery(
     emitter.emitUint16(aggEmitLoopPos);
 
     (plan as any).outputColumns = outputColumns;
+    if (isJoinQuery) {
+      const extra: Record<string, any> = {
+        outputColumns,
+        joinedTableScans,
+        allTables,
+        table0Scan,
+        isOrderSatisfied: false,
+      };
+      if (whereMetrics) {
+        extra.whereMetrics = whereMetrics;
+      }
+      return finalizeBytecode(extra, false, true);
+    }
     return finalizeBytecode({ outputColumns }, false, false);
   }
 
@@ -3225,554 +4200,55 @@ export function compileQuery(
   }
 
   if (isJoinQuery) {
-    const N = allTables.length;
-    const regMatched: number[] = new Array(N);
-    const regNullRow: number[] = new Array(N);
-    const nullFlagRegs = new Map<number, number>();
-    for (let i = 1; i < N; i++) {
-      const joinPlan = plan.joinedTables![i - 1];
-      if (joinPlan.type === "left") {
-        regMatched[i] = nextReg++;
-        regNullRow[i] = nextReg++;
-        nullFlagRegs.set(i, regNullRow[i]);
-      }
-    }
-    const regJoinLeft = nextReg++;
-    const regJoinRight = nextReg++;
-    const regZero = nextReg++;
-    const joinNullFlags: JoinNullFlags | undefined =
-      nullFlagRegs.size > 0 ? { nullFlagRegs, regZero } : undefined;
-
-    let regKey0 = -1;
-    if (table0Scan && indexCursor0 !== -1) {
-      if (table0Scan.compositeValue) {
-        regKey0 = nextReg++;
-        if (nextReg >= 64) throw new TooManyRegistersError(nextReg);
-        emitter.emitUint8(OpCode.OP_LOAD_BLOB);
-        emitter.emitUint8(regKey0);
-        emitter.emitBytes(table0Scan.compositeValue);
-      } else if (table0Scan.scanType === "multi_point") {
-        regKey0 = nextReg++;
-        if (nextReg >= 64) throw new TooManyRegistersError(nextReg);
-      } else if (table0Scan.filterIndex >= 0) {
-        regKey0 = table0Scan.filterIndex * 2 + 1;
-      } else {
-        // Synthetic range seek for ORDER BY index scan: load minimum possible value
-        regKey0 = nextReg++;
-        if (nextReg >= 64) throw new TooManyRegistersError(nextReg);
-        const minVal = getMinKeyValueForType(table0Scan.keyType);
-        emitLoadConstant(emitter, regKey0, minVal, table0Scan.keyType);
-      }
-    }
-
-    if (nextReg >= 64) {
-      throw new TooManyRegistersError(nextReg);
-    }
-
-    // Initialize constant 0 register once for LEFT JOIN match / null-row checks
-    if (joinNullFlags) {
-      emitter.emitUint8(OpCode.OP_LOAD_INT);
-      emitter.emitUint8(regZero);
-      emitter.emitInt32(0);
-    }
-
-    // Open Cursors for all tables
-    for (let i = 0; i < N; i++) {
-      emitter.emitUint8(OpCode.OP_OPEN_CURSOR);
-      emitter.emitUint8(i);
-      emitter.emitUint32(allTables[i].rootPageId);
-    }
-
-    // Open Table 0 index cursor if table0Scan is active
-    if (table0Scan && indexCursor0 !== -1) {
-      emitter.emitUint8(OpCode.OP_OPEN_INDEX);
-      emitter.emitUint8(indexCursor0);
-      emitter.emitUint32(table0Scan.index.rootPageId);
-    }
-
-    // Open index cursors for accelerated joins
-    for (let i = 1; i < N; i++) {
-      const jIdx = joinIndices[i];
-      if (jIdx) {
-        emitter.emitUint8(OpCode.OP_OPEN_INDEX);
-        emitter.emitUint8(jIdx.indexCursor);
-        emitter.emitUint32(jIdx.index.rootPageId);
-      }
-    }
-
-    const rewindJumpPatches: number[] = new Array(N);
-    const loopStartPositions: number[] = new Array(N);
-    const bodyStartPositions: number[] = new Array(N);
-    const nextRowPatchesPerTable: number[][] = Array.from(
-      { length: N },
-      () => [],
-    );
-    const nextRowEofPatches: number[] = new Array(N);
-    const limitHaltPatches: number[] = [];
-
-    // Outer table (Table 0) Seek or Rewind
-    if (table0Scan && indexCursor0 !== -1) {
-      if (table0Scan.scanType === "point") {
-        emitter.emitUint8(OpCode.OP_INDEX_SEEK_EQ);
-        emitter.emitUint8(indexCursor0);
-        emitter.emitUint8(0);
-        emitter.emitUint8(regKey0);
-        emitter.emitUint8(table0Scan.keyType);
-        rewindJumpPatches[0] = emitter.emitUint16(0);
-      } else {
-        emitter.emitUint8(OpCode.OP_INDEX_SEEK_GE);
-        emitter.emitUint8(indexCursor0);
-        emitter.emitUint8(0);
-        emitter.emitUint8(regKey0);
-        emitter.emitUint8(table0Scan.keyType);
-        rewindJumpPatches[0] = emitter.emitUint16(0);
-      }
-    } else {
-      emitter.emitUint8(OpCode.OP_REWIND);
-      emitter.emitUint8(0);
-      rewindJumpPatches[0] = emitter.emitUint16(0);
-    }
-
-    loopStartPositions[0] = emitter.currentOffset();
-
-    // Early filter pushdown for Table 0
-    if (pushedFilters[0] && pushedFilters[0].length > 0) {
-      const root0 = buildRootFilter(pushedFilters[0]);
-      emitFilterTree(
-        root0,
-        allTables[0],
-        emitter,
-        leafRegMap,
-        nextRowPatchesPerTable[0],
-        plan.udfNameMap,
-        allTables,
-        filterSetMap,
-        nextReg,
-      );
-    }
-
-    // Nested Joined Tables (1..N-1)
-    for (let i = 1; i < N; i++) {
-      const joinPlan = plan.joinedTables![i - 1];
-      const jIdx = joinIndices[i];
-
-      if (joinPlan.type === "left") {
-        emitter.emitUint8(OpCode.OP_LOAD_INT);
-        emitter.emitUint8(regMatched[i]);
-        emitter.emitInt32(0);
-        emitter.emitUint8(OpCode.OP_LOAD_INT);
-        emitter.emitUint8(regNullRow[i]);
-        emitter.emitInt32(0);
-      }
-
-      if (jIdx && jIdx.isUnique) {
-        // Point seek into unique index (guarded if outer table is a prior LEFT JOIN in null-row mode)
-        emitReadColumnGuarded(
-          emitter,
-          jIdx.outerCol.cursor,
-          jIdx.outerCol.colIdx,
-          regJoinLeft,
-          jIdx.outerCol.col.type,
-          joinNullFlags,
-        );
-
-        emitter.emitUint8(OpCode.OP_INDEX_SEEK_EQ);
-        emitter.emitUint8(jIdx.indexCursor);
-        emitter.emitUint8(i); // data cursor
-        emitter.emitUint8(regJoinLeft);
-        emitter.emitUint8(jIdx.outerCol.col.type);
-        rewindJumpPatches[i] = emitter.emitUint16(0); // If not found, jumps to eofPos of table i
-
-        loopStartPositions[i] = emitter.currentOffset();
-
-        if (
-          joinPlan.type === "inner" &&
-          pushedFilters[i] &&
-          pushedFilters[i].length > 0
-        ) {
-          const rootI = buildRootFilter(pushedFilters[i]);
-          emitFilterTree(
-            rootI,
-            allTables[i],
-            emitter,
-            leafRegMap,
-            nextRowPatchesPerTable[i],
-            plan.udfNameMap,
-            allTables,
-            filterSetMap,
-            nextReg,
-          );
-        }
-
-        if (joinPlan.type === "left") {
-          emitter.emitUint8(OpCode.OP_LOAD_INT);
-          emitter.emitUint8(regMatched[i]);
-          emitter.emitInt32(1);
-        }
-      } else if (jIdx && !jIdx.isUnique) {
-        // Range seek into non-unique index (guarded if outer table is a prior LEFT JOIN in null-row mode)
-        emitReadColumnGuarded(
-          emitter,
-          jIdx.outerCol.cursor,
-          jIdx.outerCol.colIdx,
-          regJoinLeft,
-          jIdx.outerCol.col.type,
-          joinNullFlags,
-        );
-
-        emitter.emitUint8(OpCode.OP_INDEX_SEEK_GE);
-        emitter.emitUint8(jIdx.indexCursor);
-        emitter.emitUint8(i); // data cursor
-        emitter.emitUint8(regJoinLeft);
-        emitter.emitUint8(jIdx.outerCol.col.type);
-        rewindJumpPatches[i] = emitter.emitUint16(0); // If no entries >= key, jumps to eofPos
-
-        loopStartPositions[i] = emitter.currentOffset();
-
-        emitReadColumn(
-          emitter,
-          i,
-          jIdx.innerCol.colIdx,
-          regJoinRight,
-          jIdx.innerCol.col.type,
-        );
-
-        emitter.emitUint8(OpCode.OP_EQ);
-        emitter.emitUint8(regJoinLeft);
-        emitter.emitUint8(regJoinRight);
-        const condMatchPatch = emitter.emitUint16(0);
-
-        // Mismatch: we scanned past all duplicates for this key! Jump to eofPos
-        emitter.emitUint8(OpCode.OP_JUMP);
-        nextRowPatchesPerTable[i].push(emitter.emitUint16(0));
-
-        // Match
-        emitter.patchUint16(condMatchPatch, emitter.currentOffset());
-
-        if (
-          joinPlan.type === "inner" &&
-          pushedFilters[i] &&
-          pushedFilters[i].length > 0
-        ) {
-          const rootI = buildRootFilter(pushedFilters[i]);
-          emitFilterTree(
-            rootI,
-            allTables[i],
-            emitter,
-            leafRegMap,
-            nextRowPatchesPerTable[i],
-            plan.udfNameMap,
-            allTables,
-            filterSetMap,
-            nextReg,
-          );
-        }
-
-        if (joinPlan.type === "left") {
-          emitter.emitUint8(OpCode.OP_LOAD_INT);
-          emitter.emitUint8(regMatched[i]);
-          emitter.emitInt32(1);
-        }
-      } else {
-        // Cartesian Fallback
-        emitter.emitUint8(OpCode.OP_REWIND);
-        emitter.emitUint8(i);
-        rewindJumpPatches[i] = emitter.emitUint16(0);
-
-        loopStartPositions[i] = emitter.currentOffset();
-
-        const resolvedLeft = resolveColumnAcrossTables(
-          joinPlan.leftCol,
-          allTables,
-        );
-        if (!resolvedLeft) {
-          throw new Error(
-            `Join column "${joinPlan.leftCol}" not found in tables`,
-          );
-        }
-        const resolvedRight = resolveColumnAcrossTables(
-          joinPlan.rightCol,
-          allTables,
-        );
-        if (!resolvedRight) {
-          throw new Error(
-            `Join column "${joinPlan.rightCol}" not found in tables`,
-          );
-        }
-
-        emitReadColumnGuarded(
-          emitter,
-          resolvedLeft.cursor,
-          resolvedLeft.colIdx,
-          regJoinLeft,
-          resolvedLeft.col.type,
-          joinNullFlags,
-        );
-        emitReadColumnGuarded(
-          emitter,
-          resolvedRight.cursor,
-          resolvedRight.colIdx,
-          regJoinRight,
-          resolvedRight.col.type,
-          joinNullFlags,
-        );
-
-        let cmpOp: OpCode;
-        switch (joinPlan.op) {
-          case "=":
-            cmpOp = OpCode.OP_EQ;
-            break;
-          case "!=":
-            cmpOp = OpCode.OP_NE;
-            break;
-          case ">":
-            cmpOp = OpCode.OP_GT;
-            break;
-          case ">=":
-            cmpOp = OpCode.OP_GE;
-            break;
-          case "<":
-            cmpOp = OpCode.OP_LT;
-            break;
-          case "<=":
-            cmpOp = OpCode.OP_LE;
-            break;
-          default:
-            cmpOp = OpCode.OP_EQ;
-        }
-
-        emitter.emitUint8(cmpOp);
-        emitter.emitUint8(regJoinLeft);
-        emitter.emitUint8(regJoinRight);
-        const condMatchPatch = emitter.emitUint16(0);
-
-        // Mismatch: jump to nextRow for table i
-        emitter.emitUint8(OpCode.OP_JUMP);
-        nextRowPatchesPerTable[i].push(emitter.emitUint16(0));
-
-        // Match
-        emitter.patchUint16(condMatchPatch, emitter.currentOffset());
-
-        if (
-          joinPlan.type === "inner" &&
-          pushedFilters[i] &&
-          pushedFilters[i].length > 0
-        ) {
-          const rootI = buildRootFilter(pushedFilters[i]);
-          emitFilterTree(
-            rootI,
-            allTables[i],
-            emitter,
-            leafRegMap,
-            nextRowPatchesPerTable[i],
-            plan.udfNameMap,
-            allTables,
-            filterSetMap,
-            nextReg,
-          );
-        }
-
-        if (joinPlan.type === "left") {
-          emitter.emitUint8(OpCode.OP_LOAD_INT);
-          emitter.emitUint8(regMatched[i]);
-          emitter.emitInt32(1);
-        }
-      }
-
-      // Entry point into downstream join loops (i+1..N-1) and final WHERE/SELECT.
-      // When a LEFT JOIN has 0 matches, we set regNullRow[i] = 1 and jump here so all
-      // downstream joins (INNER or LEFT) and final filters/projections execute normally!
-      bodyStartPositions[i] = emitter.currentOffset();
-    }
-
-    // Innermost: remaining WHERE filters (honoring LEFT JOIN null-row flags)
-    emitFilterTree(
-      rootRemainingFilter,
-      table,
-      emitter,
-      leafRegMap,
-      nextRowPatchesPerTable[N - 1],
-      plan.udfNameMap,
-      allTables,
-      filterSetMap,
-      nextReg,
-      joinNullFlags,
-    );
-
     const hasOrderBy = plan.orderBy !== undefined && plan.orderBy.length > 0;
     const shouldApplyLimitOffset = !hasOrderBy || isJoinOrderPreserved;
 
-    let offsetSkipPatch = -1;
-    if (hasOffset && shouldApplyLimitOffset) {
-      emitter.emitUint8(OpCode.OP_OFFSET);
-      emitter.emitUint8(regOffset);
-      offsetSkipPatch = emitter.emitUint16(0);
-    }
-
-    let exprTempReg = nextReg;
-    const allocExprReg = () => {
-      if (exprTempReg >= 64) throw new TooManyRegistersError(exprTempReg);
-      return exprTempReg++;
-    };
-
-    for (let k = 0; k < outSelectExprs.length; k++) {
-      emitExpression(
-        outSelectExprs[k].expr,
-        table,
-        emitter,
-        0,
-        outStartReg + k,
-        allocExprReg,
-        plan.udfNameMap,
-        undefined,
-        allTables,
+    const { joinedTableScans } = emitJoinScan(
+      nextReg,
+      ({
         joinNullFlags,
-      );
-    }
-
-    emitter.emitUint8(OpCode.OP_RESULT_ROW);
-    emitter.emitUint8(outStartReg);
-    emitter.emitUint8(outSelectExprs.length);
-
-    if (hasLimit && shouldApplyLimitOffset) {
-      emitter.emitUint8(OpCode.OP_LIMIT);
-      emitter.emitUint8(regLimit);
-      limitHaltPatches.push(emitter.emitUint16(0));
-    }
-
-    // Close loops from innermost to outermost
-    for (let i = N - 1; i >= 1; i--) {
-      const nextRowPos = emitter.currentOffset();
-      if (i === N - 1 && offsetSkipPatch !== -1) {
-        emitter.patchUint16(offsetSkipPatch, nextRowPos);
-      }
-      for (const patch of nextRowPatchesPerTable[i]) {
-        emitter.patchUint16(patch, nextRowPos);
-      }
-
-      const joinPlan = plan.joinedTables![i - 1];
-      let exitNullRowPassPatch = -1;
-      if (joinPlan.type === "left") {
-        // If we are finishing the synthetic NULL-row pass (regNullRow[i] !== 0),
-        // exit this join loop immediately without advancing cursor i.
-        emitter.emitUint8(OpCode.OP_EQ);
-        emitter.emitUint8(regNullRow[i]);
-        emitter.emitUint8(regZero);
-        const advanceRealPatch = emitter.emitUint16(0);
-
-        emitter.emitUint8(OpCode.OP_JUMP);
-        exitNullRowPassPatch = emitter.emitUint16(0);
-
-        emitter.patchUint16(advanceRealPatch, emitter.currentOffset());
-      }
-
-      const jIdx = joinIndices[i];
-      if (jIdx && jIdx.isUnique) {
-        // Point seek: at most 1 match
-        const eofPos = emitter.currentOffset();
-        emitter.patchUint16(rewindJumpPatches[i], eofPos);
-      } else if (jIdx && !jIdx.isUnique) {
-        // Non-unique index: advance index cursor to next entry
-        emitter.emitUint8(OpCode.OP_INDEX_NEXT);
-        emitter.emitUint8(jIdx.indexCursor);
-        emitter.emitUint8(i); // data cursor
-        nextRowEofPatches[i] = emitter.emitUint16(0);
-
-        emitter.emitUint8(OpCode.OP_JUMP);
-        emitter.emitUint16(loopStartPositions[i]);
-
-        const eofPos = emitter.currentOffset();
-        emitter.patchUint16(rewindJumpPatches[i], eofPos);
-        emitter.patchUint16(nextRowEofPatches[i], eofPos);
-      } else {
-        // Cartesian fallback: OP_NEXT_ROW
-        emitter.emitUint8(OpCode.OP_NEXT_ROW);
-        emitter.emitUint8(i);
-        nextRowEofPatches[i] = emitter.emitUint16(0);
-
-        emitter.emitUint8(OpCode.OP_JUMP);
-        emitter.emitUint16(loopStartPositions[i]);
-
-        const eofPos = emitter.currentOffset();
-        emitter.patchUint16(rewindJumpPatches[i], eofPos);
-        emitter.patchUint16(nextRowEofPatches[i], eofPos);
-      }
-
-      if (joinPlan.type === "left") {
-        // If cursor i had 0 matches, perform a single synthetic NULL-row pass through
-        // bodyStartPositions[i] (which runs all downstream joins, WHERE, and SELECT).
-        emitter.emitUint8(OpCode.OP_EQ);
-        emitter.emitUint8(regMatched[i]);
-        emitter.emitUint8(regZero);
-        const enterNullRowPatch = emitter.emitUint16(0);
-
-        emitter.emitUint8(OpCode.OP_JUMP);
-        const skipNullRowPatch = emitter.emitUint16(0);
-
-        emitter.patchUint16(enterNullRowPatch, emitter.currentOffset());
-        emitter.emitUint8(OpCode.OP_LOAD_INT);
-        emitter.emitUint8(regMatched[i]);
-        emitter.emitInt32(1);
-        emitter.emitUint8(OpCode.OP_LOAD_INT);
-        emitter.emitUint8(regNullRow[i]);
-        emitter.emitInt32(1);
-        emitter.emitUint8(OpCode.OP_JUMP);
-        emitter.emitUint16(bodyStartPositions[i]);
-
-        const afterLoopPos = emitter.currentOffset();
-        emitter.patchUint16(skipNullRowPatch, afterLoopPos);
-        if (exitNullRowPassPatch !== -1) {
-          emitter.patchUint16(exitNullRowPassPatch, afterLoopPos);
+        scratchBaseReg,
+        innermostNextRowPatches,
+        limitHaltPatches,
+      }) => {
+        if (hasOffset && shouldApplyLimitOffset) {
+          emitter.emitUint8(OpCode.OP_OFFSET);
+          emitter.emitUint8(regOffset);
+          innermostNextRowPatches.push(emitter.emitUint16(0));
         }
-      }
-    }
 
-    const nextRowPos0 = emitter.currentOffset();
-    for (const patch of nextRowPatchesPerTable[0]) {
-      emitter.patchUint16(patch, nextRowPos0);
-    }
+        const allocExprReg = createRegAllocator(scratchBaseReg);
 
-    if (table0Scan && indexCursor0 !== -1) {
-      if (table0Scan.scanType === "point") {
-        emitter.emitUint8(OpCode.OP_JUMP);
-        nextRowEofPatches[0] = emitter.emitUint16(0);
-      } else {
-        emitter.emitUint8(OpCode.OP_INDEX_NEXT);
-        emitter.emitUint8(indexCursor0);
-        emitter.emitUint8(0);
-        nextRowEofPatches[0] = emitter.emitUint16(0);
+        for (let k = 0; k < outSelectExprs.length; k++) {
+          emitExpression(
+            outSelectExprs[k].expr,
+            table,
+            emitter,
+            0,
+            outStartReg + k,
+            allocExprReg,
+            plan.udfNameMap,
+            undefined,
+            allTables,
+            joinNullFlags,
+            originalTables,
+          );
+        }
 
-        emitter.emitUint8(OpCode.OP_JUMP);
-        emitter.emitUint16(loopStartPositions[0]);
-      }
-    } else {
-      emitter.emitUint8(OpCode.OP_NEXT_ROW);
-      emitter.emitUint8(0);
-      nextRowEofPatches[0] = emitter.emitUint16(0);
+        emitter.emitUint8(OpCode.OP_RESULT_ROW);
+        emitter.emitUint8(outStartReg);
+        emitter.emitUint8(outSelectExprs.length);
 
-      emitter.emitUint8(OpCode.OP_JUMP);
-      emitter.emitUint16(loopStartPositions[0]);
-    }
-
-    const eofPos0 = emitter.currentOffset();
-    emitter.patchUint16(rewindJumpPatches[0], eofPos0);
-    emitter.patchUint16(nextRowEofPatches[0], eofPos0);
-    for (const patch of limitHaltPatches) {
-      emitter.patchUint16(patch, eofPos0);
-    }
+        if (hasLimit && shouldApplyLimitOffset) {
+          emitter.emitUint8(OpCode.OP_LIMIT);
+          emitter.emitUint8(regLimit);
+          limitHaltPatches.push(emitter.emitUint16(0));
+        }
+      },
+    );
 
     emitter.emitUint8(OpCode.OP_HALT);
 
-    const joinedTableScans = plan.joinedTables?.map((j, idx) => {
-      const tableIdx = idx + 1;
-      const cand = joinIndices[tableIdx];
-      return {
-        tableIndex: tableIdx,
-        tableName: j.table.name,
-        scanType: cand ? ("IndexScan" as const) : ("TableScan" as const),
-        indexName: cand ? cand.index.name : undefined,
-      };
-    });
     if (isJoinOrderPreserved) {
       plan.isOrderSatisfied = true;
     }

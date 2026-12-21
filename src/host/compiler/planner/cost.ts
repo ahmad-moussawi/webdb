@@ -105,12 +105,15 @@ export class CostBasedPlanner implements QueryPlanner {
     if (N <= 1 || !plan.joinedTables || plan.joinedTables.length === 0) {
       const singleFilters = new Map<number, QueryFilter[]>();
       singleFilters.set(0, workingFilters);
+      const isAggSingle =
+        (plan.aggregates !== undefined && plan.aggregates.length > 0) ||
+        (plan.groupBy !== undefined && plan.groupBy.length > 0);
 
       const baseCost = getSingleTableBaseCost(
         plan.table,
         workingFilters,
-        plan.orderBy,
-        plan.limit,
+        isAggSingle ? undefined : plan.orderBy,
+        isAggSingle ? undefined : plan.limit,
       );
 
       return {
@@ -127,14 +130,14 @@ export class CostBasedPlanner implements QueryPlanner {
           crossFilters: [],
           tableScanTypes: [baseCost.scanType],
           tableIndexNames: [baseCost.indexName],
-          isOrderSatisfied: baseCost.isOrderSatisfied,
-          sortCostAvoided: baseCost.sortCostAvoided,
+          isOrderSatisfied: isAggSingle ? false : baseCost.isOrderSatisfied,
+          sortCostAvoided: isAggSingle ? undefined : baseCost.sortCostAvoided,
         },
         isAlwaysFalse: false,
         isAlwaysTrue: whereMetrics.isAlwaysTrue,
         whereMetrics,
-        isOrderSatisfied: baseCost.isOrderSatisfied,
-        sortCostAvoided: baseCost.sortCostAvoided,
+        isOrderSatisfied: isAggSingle ? false : baseCost.isOrderSatisfied,
+        sortCostAvoided: isAggSingle ? undefined : baseCost.sortCostAvoided,
       };
     }
 
@@ -197,18 +200,25 @@ export class CostBasedPlanner implements QueryPlanner {
 
     const dp = new Map<number, DPState>();
 
+    const isAggQuery =
+      (plan.aggregates !== undefined && plan.aggregates.length > 0) ||
+      (plan.groupBy !== undefined && plan.groupBy.length > 0);
+    const effectiveOrderBy = isAggQuery ? undefined : plan.orderBy;
+
     // 1. Base states (subsets of size 1)
     for (let i = 0; i < N; i++) {
       if (dependencies[i].size === 0) {
-        const canPreserve = doesTableSatisfyJoinOrderKeys(
-          originalTables[i],
-          i,
-          originalTables,
-          plan.orderBy,
-          plan.selectExprs,
-        );
+        const canPreserve =
+          !isAggQuery &&
+          doesTableSatisfyJoinOrderKeys(
+            originalTables[i],
+            i,
+            originalTables,
+            effectiveOrderBy,
+            plan.selectExprs,
+          );
         const orderKeysForTable = canPreserve
-          ? plan.orderBy!.map((k) => {
+          ? effectiveOrderBy!.map((k) => {
               const col = k.colName ?? "";
               const shortCol = col.includes(".")
                 ? col.slice(col.lastIndexOf(".") + 1)
@@ -279,7 +289,7 @@ export class CostBasedPlanner implements QueryPlanner {
           const existingOrderSatisfied = existing?.isOrderSatisfied === true;
 
           // When completing the full join (size === N), account for avoided explicit sort
-          if (size === N && plan.orderBy && plan.orderBy.length > 0) {
+          if (size === N && effectiveOrderBy && effectiveOrderBy.length > 0) {
             if (!candidateOrderSatisfied && evalRes.newRows > 1) {
               candidateTotalCost +=
                 evalRes.newRows * Math.log2(evalRes.newRows) * this.rowEvalCost;
@@ -393,9 +403,13 @@ export class CostBasedPlanner implements QueryPlanner {
       originalTables,
     );
 
-    const finalOrderSatisfied = bestState?.isOrderSatisfied === true;
+    const finalOrderSatisfied =
+      !isAggQuery && bestState?.isOrderSatisfied === true;
     const finalSortCostAvoided =
-      finalOrderSatisfied && plan.orderBy && plan.orderBy.length > 0 && winningRows > 1
+      finalOrderSatisfied &&
+      effectiveOrderBy &&
+      effectiveOrderBy.length > 0 &&
+      winningRows > 1
         ? winningRows * Math.log2(winningRows) * this.rowEvalCost
         : undefined;
 

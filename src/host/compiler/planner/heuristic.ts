@@ -42,12 +42,17 @@ export class HeuristicPlanner implements QueryPlanner {
       originalTables,
     );
 
+    const isAggQuery =
+      (plan.aggregates !== undefined && plan.aggregates.length > 0) ||
+      (plan.groupBy !== undefined && plan.groupBy.length > 0);
+    const effectiveOrderBy = isAggQuery ? undefined : plan.orderBy;
+
     if (N <= 1 || !plan.joinedTables || plan.joinedTables.length === 0) {
       const base = getSingleTableBaseCost(
         originalTables[0],
         singleTableFilters.get(0) ?? [],
-        plan.orderBy,
-        plan.limit,
+        effectiveOrderBy,
+        isAggQuery ? undefined : plan.limit,
       );
       return {
         plan,
@@ -61,11 +66,11 @@ export class HeuristicPlanner implements QueryPlanner {
           crossFilters,
           tableScanTypes: [base.scanType],
           tableIndexNames: [base.indexName],
-          isOrderSatisfied: base.isOrderSatisfied,
-          sortCostAvoided: base.sortCostAvoided,
+          isOrderSatisfied: isAggQuery ? false : base.isOrderSatisfied,
+          sortCostAvoided: isAggQuery ? undefined : base.sortCostAvoided,
         },
-        isOrderSatisfied: base.isOrderSatisfied,
-        sortCostAvoided: base.sortCostAvoided,
+        isOrderSatisfied: isAggQuery ? false : base.isOrderSatisfied,
+        sortCostAvoided: isAggQuery ? undefined : base.sortCostAvoided,
       };
     }
 
@@ -73,15 +78,17 @@ export class HeuristicPlanner implements QueryPlanner {
 
     // Compute base costs for each table as a candidate driving table
     const baseStats = originalTables.map((t, idx) => {
-      const canPreserve = doesTableSatisfyJoinOrderKeys(
-        t,
-        idx,
-        originalTables,
-        plan.orderBy,
-        plan.selectExprs,
-      );
+      const canPreserve =
+        !isAggQuery &&
+        doesTableSatisfyJoinOrderKeys(
+          t,
+          idx,
+          originalTables,
+          effectiveOrderBy,
+          plan.selectExprs,
+        );
       const orderKeysForTable = canPreserve
-        ? plan.orderBy!.map((k) => {
+        ? effectiveOrderBy!.map((k) => {
             const col = k.colName ?? "";
             const shortCol = col.includes(".")
               ? col.slice(col.lastIndexOf(".") + 1)
@@ -249,9 +256,13 @@ export class HeuristicPlanner implements QueryPlanner {
     );
     const effectiveSelectExprs = materializeOutputSelectExprs(plan, originalTables);
 
-    const finalOrderSatisfied = baseStats[drivingIdx]?.isOrderSatisfied === true;
+    const finalOrderSatisfied =
+      !isAggQuery && baseStats[drivingIdx]?.isOrderSatisfied === true;
     const finalSortCostAvoided =
-      finalOrderSatisfied && plan.orderBy && plan.orderBy.length > 0 && currentRows > 1
+      finalOrderSatisfied &&
+      effectiveOrderBy &&
+      effectiveOrderBy.length > 0 &&
+      currentRows > 1
         ? currentRows * Math.log2(currentRows) * COST_ROW_EVAL
         : undefined;
 

@@ -1583,13 +1583,15 @@ export class QueryBuilder {
           const already = this.aggExprs.some((a) => a.alias === f.alias);
           if (!already) {
             const arg0 = f.expr.args[0];
+            const isColArg = arg0 && arg0.type === 'col';
             const colName =
-              arg0 && arg0.type === 'col' && arg0.name !== '*'
-                ? arg0.name
-                : undefined;
+              isColArg && arg0.name !== '*' ? arg0.name : undefined;
+            const aggArgExpr =
+              arg0 && !isColArg ? arg0 : undefined;
             this.aggExprs.push({
               func: fnName as AggFunc,
               colName,
+              expr: aggArgExpr,
               alias: f.alias,
             });
           }
@@ -2582,7 +2584,7 @@ export class QueryBuilder {
     for (const { keyRow, rows: groupRows } of buckets.values()) {
       const outRow: DbRow = { ...keyRow };
       for (const agg of this.aggExprs) {
-        const val = computeAggOnRows(groupRows, agg.func, agg.colName);
+        const val = computeAggOnRows(groupRows, agg.func, agg.colName, agg.expr);
         const aggName =
           agg.alias ?? (agg.colName ? `${agg.func}_${agg.colName}` : agg.func);
         outRow[aggName] = val;
@@ -2926,20 +2928,36 @@ export class QueryBuilder {
       k.colName ?? (k.expr ? deriveDefaultAlias(k.expr) : undefined);
     if (!rawKey) return undefined;
 
-    if (row[rawKey] !== undefined) return row[rawKey];
+    if (Object.hasOwn(row, rawKey) && row[rawKey] !== undefined) return row[rawKey];
 
     const shortCol = rawKey.includes('.')
       ? rawKey.slice(rawKey.lastIndexOf('.') + 1)
       : rawKey;
-    if (row[shortCol] !== undefined) return row[shortCol];
+    if (Object.hasOwn(row, shortCol) && row[shortCol] !== undefined) return row[shortCol];
+
+    const rawLower = rawKey.toLowerCase();
+    const shortLower = shortCol.toLowerCase();
+    for (const key of Object.keys(row)) {
+      const kLower = key.toLowerCase();
+      if ((kLower === rawLower || kLower === shortLower) && row[key] !== undefined) {
+        return row[key];
+      }
+    }
 
     if (this.selectFields.length > 0) {
       for (const f of this.selectFields) {
+        const fAliasLower = f.alias.toLowerCase();
+        const fSrcLower = f.sourceCol?.toLowerCase();
+        const fSrcShort =
+          fSrcLower && fSrcLower.includes('.')
+            ? fSrcLower.slice(fSrcLower.lastIndexOf('.') + 1)
+            : fSrcLower;
         if (
-          f.sourceCol === rawKey ||
-          f.sourceCol === shortCol ||
-          f.alias === rawKey ||
-          f.alias === shortCol
+          fSrcLower === rawLower ||
+          fSrcLower === shortLower ||
+          fSrcShort === shortLower ||
+          fAliasLower === rawLower ||
+          fAliasLower === shortLower
         ) {
           if (row[f.alias] !== undefined) return row[f.alias];
         }
@@ -2965,18 +2983,44 @@ export class QueryBuilder {
       for (const k of this.orderKeys) {
         const valA = this.getOrderKeyValue(a, k);
         const valB = this.getOrderKeyValue(b, k);
+        const aNull = valA === null || valA === undefined;
+        const bNull = valB === null || valB === undefined;
+        if (aNull && bNull) continue;
+        const nullsFirst =
+          k.nullOrder === 'nulls_first'
+            ? true
+            : k.nullOrder === 'nulls_last'
+              ? false
+              : k.direction !== 'desc';
+        if (aNull) return nullsFirst ? -1 : 1;
+        if (bNull) return nullsFirst ? 1 : -1;
         if (valA === valB) continue;
-        if (valA === null || valA === undefined) {
-          return k.nullOrder === 'nulls_first' ? -1 : 1;
-        }
-        if (valB === null || valB === undefined) {
-          return k.nullOrder === 'nulls_first' ? 1 : -1;
-        }
         const dir = k.direction === 'desc' ? -1 : 1;
-        if (typeof valA === 'number' && typeof valB === 'number') {
-          return (valA - valB) * dir;
+        if (
+          (typeof valA === 'bigint' || typeof valA === 'number') &&
+          (typeof valB === 'bigint' || typeof valB === 'number')
+        ) {
+          if (valA < valB) return -1 * dir;
+          if (valA > valB) return 1 * dir;
+          continue;
         }
-        return String(valA).localeCompare(String(valB)) * dir;
+        if (typeof valA === 'boolean' && typeof valB === 'boolean') {
+          return (Number(valA) - Number(valB)) * dir;
+        }
+        if (valA instanceof Uint8Array && valB instanceof Uint8Array) {
+          const minLen = Math.min(valA.byteLength, valB.byteLength);
+          for (let i = 0; i < minLen; i++) {
+            if (valA[i] !== valB[i]) {
+              return (valA[i] - valB[i]) * dir;
+            }
+          }
+          if (valA.byteLength !== valB.byteLength) {
+            return (valA.byteLength - valB.byteLength) * dir;
+          }
+          continue;
+        }
+        const cmp = String(valA).localeCompare(String(valB));
+        if (cmp !== 0) return cmp * dir;
       }
       return 0;
     });
@@ -3183,7 +3227,7 @@ export class QueryBuilder {
       vdbeSelectFields = undefined;
     }
 
-    if (hasJoins && hasOrderBy && vdbeSelectExprs.length > 0) {
+    if (hasJoins && hasOrderBy && !hasAggsOrGrouping && vdbeSelectExprs.length > 0) {
       for (const k of this.orderKeys) {
         const col = k.colName;
         if (col) {
@@ -3219,14 +3263,14 @@ export class QueryBuilder {
       vdbeWhereFilters,
       {
         limit:
-          (hasJoins && hasOrderBy && hasAggsOrGrouping) ||
+          (hasOrderBy && hasAggsOrGrouping) ||
           hasCorrelatedHaving ||
           (batchedWhereFilters.length > 0 && hasOrderBy) ||
           orderByReferencesBatchedUdf
             ? null
             : this.limitCount,
         offset:
-          (hasJoins && hasOrderBy && hasAggsOrGrouping) ||
+          (hasOrderBy && hasAggsOrGrouping) ||
           hasCorrelatedHaving ||
           (batchedWhereFilters.length > 0 && hasOrderBy) ||
           orderByReferencesBatchedUdf

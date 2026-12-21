@@ -4684,7 +4684,11 @@ export class WebDB implements IDatabaseQueryExecutor {
           (bytecode as any).planMetrics?.isOrderSatisfied ??
           false,
         sortCostAvoided:
-          (bytecode as any).planMetrics?.sortCostAvoided ?? undefined,
+          ((bytecode as any).isOrderSatisfied ??
+            (bytecode as any).planMetrics?.isOrderSatisfied ??
+            false)
+            ? ((bytecode as any).planMetrics?.sortCostAvoided ?? undefined)
+            : undefined,
       },
       bytecodeSize: bytecode.byteLength,
       instructions,

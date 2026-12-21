@@ -84,6 +84,7 @@ export class NoOpPlanner implements QueryPlanner {
         selectExprs: effectiveSelectExprs,
       },
       orderedTables: originalTables,
+      rootFilter,
       metrics: {
         totalCost,
         estimatedRows,
