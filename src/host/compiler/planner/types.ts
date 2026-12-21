@@ -360,6 +360,7 @@ export function buildJoinEdges(
 
   if (!plan.joinedTables) return { edges, dependencies };
 
+  const leftJoinedIndices = new Set<number>();
   for (let j = 0; j < plan.joinedTables.length; j++) {
     const jp = plan.joinedTables[j];
     const joinedIdx = j + 1;
@@ -377,11 +378,15 @@ export function buildJoinEdges(
         declaredRightTable: joinedIdx,
       });
 
+      const outerTbl =
+        leftRes.tableIdx === joinedIdx ? rightRes.tableIdx : leftRes.tableIdx;
       // Semantic constraint for LEFT JOIN:
       // In `A LEFT JOIN B`, B cannot be evaluated before A (A is the outer preserved table).
       if (jp.type === 'left') {
-        const outerTbl =
-          leftRes.tableIdx === joinedIdx ? rightRes.tableIdx : leftRes.tableIdx;
+        leftJoinedIndices.add(joinedIdx);
+        dependencies[joinedIdx].add(outerTbl);
+      } else if (leftJoinedIndices.has(outerTbl)) {
+        // In `A LEFT JOIN B INNER JOIN C ON B.k = C.k`, C cannot be evaluated before B
         dependencies[joinedIdx].add(outerTbl);
       }
     }

@@ -7,19 +7,6 @@ import {
   DmlOptions,
 } from '../../types/index.js';
 import { MAX_IN_LIST_SIZE } from '../../constants.js';
-
-function setRowProp(obj: DbRow, key: string, value: any): void {
-  if (key === '__proto__') {
-    Object.defineProperty(obj, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-  } else {
-    obj[key] = value;
-  }
-}
 import {
   ComparisonOp,
   QueryFilter,
@@ -56,6 +43,15 @@ import {
   type LiveQueryOptions,
   type LiveQueryState,
 } from './live_query.js';
+import {
+  canonicalTupleKey,
+  valuesEqualSql,
+  getRowValue as getRowValueHelper,
+  runJsPostPipeline,
+  doesOrderByReferenceSelectSubquery,
+  executeHybridPlan,
+  explainHybridPlan,
+} from '../executor/js_post_processor.js';
 
 export type SelectFunction =
   | 'count'
@@ -81,6 +77,17 @@ export interface SelectColumnSpec {
 export interface SubquerySelectSpec {
   subquery: QueryBuilder;
   as: string;
+}
+
+export function isSubquerySelectSpec(val: any): val is SubquerySelectSpec {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    'subquery' in val &&
+    'as' in val &&
+    typeof val.as === 'string' &&
+    isQueryBuilder(val.subquery)
+  );
 }
 
 export function isQueryBuilder(val: any): val is QueryBuilder {
@@ -383,6 +390,7 @@ export interface QueryShape {
 export interface JoinClause {
   type: JoinType;
   table: string;
+  subquery?: QueryBuilder;
   leftCol: string;
   op: ComparisonOp;
   rightCol: string;
@@ -441,6 +449,7 @@ export interface IDatabaseQueryExecutor {
     options?: DmlOptions,
   ): Promise<number>;
   getTable?(tableName: string): Promise<TableMeta>;
+  getPlanner?(): QueryPlanner | undefined;
   transaction?<T>(
     callback: (tx: IDatabaseQueryExecutor) => Promise<T>,
     options?: DmlOptions,
@@ -484,6 +493,7 @@ export class QueryBuilder {
   private db: IDatabaseQueryExecutor;
   private tableName: string;
   private sourceSubquery?: QueryBuilder;
+  private sourceAlias?: string;
   private filters: QueryFilter[] = [];
   private selectFields: NormalizedSelectField[] = [];
   private limitCount: number | null = null;
@@ -503,9 +513,21 @@ export class QueryBuilder {
     return this;
   }
 
-  constructor(db: IDatabaseQueryExecutor, tableOrSubquery: string | QueryBuilder) {
+  constructor(
+    db: IDatabaseQueryExecutor,
+    tableOrSubquery: string | QueryBuilder | SubquerySelectSpec,
+  ) {
     this.db = db;
-    if (isQueryBuilder(tableOrSubquery)) {
+    if (isSubquerySelectSpec(tableOrSubquery)) {
+      this.sourceSubquery = tableOrSubquery.subquery;
+      this.sourceAlias = tableOrSubquery.as;
+      this.tableName = tableOrSubquery.as;
+      this.assertSubqueryDepth();
+      notifyLiveQueryTableRead(
+        this.db,
+        tableOrSubquery.subquery.getReferencedTables(),
+      );
+    } else if (isQueryBuilder(tableOrSubquery)) {
       this.sourceSubquery = tableOrSubquery;
       this.tableName = '__subquery__';
       this.assertSubqueryDepth();
@@ -532,14 +554,17 @@ export class QueryBuilder {
     const tables = new Set<string>();
     const collectFromQb = (qb: QueryBuilder | undefined) => {
       if (!qb) return;
-      if (qb.tableName && qb.tableName !== '__subquery__') {
-        tables.add(qb.tableName);
-      }
       if (qb.sourceSubquery) {
         collectFromQb(qb.sourceSubquery);
+      } else if (qb.tableName && qb.tableName !== '__subquery__') {
+        tables.add(qb.tableName);
       }
       for (const j of qb.joins) {
-        if (j.table) tables.add(j.table);
+        if (j.subquery && isQueryBuilder(j.subquery)) {
+          collectFromQb(j.subquery);
+        } else if (j.table) {
+          tables.add(j.table);
+        }
       }
       for (const f of qb.selectFields) {
         if (f.subquery && isQueryBuilder(f.subquery)) {
@@ -578,6 +603,14 @@ export class QueryBuilder {
     return this.aggExprs;
   }
 
+  getGroupCols(): string[] {
+    return this.groupCols;
+  }
+
+  getGroupKeys(): GroupKey[] {
+    return this.groupKeys;
+  }
+
   private getFilterSubqueryDepth(filter: QueryFilter): number {
     let max = 0;
     if (filter.subquery && isQueryBuilder(filter.subquery)) {
@@ -602,6 +635,11 @@ export class QueryBuilder {
     if (this.sourceSubquery) {
       max = Math.max(max, 1 + this.sourceSubquery.getMaxSubqueryDepth());
     }
+    for (const j of this.joins) {
+      if (j.subquery) {
+        max = Math.max(max, 1 + j.subquery.getMaxSubqueryDepth());
+      }
+    }
     for (const f of this.selectFields) {
       if (f.subquery) {
         max = Math.max(max, 1 + f.subquery.getMaxSubqueryDepth());
@@ -623,84 +661,111 @@ export class QueryBuilder {
     }
   }
 
-  join(
-    table: string,
-    leftCol: string,
-    rightCol: string,
-  ): this;
-  join(
-    table: string,
-    leftCol: string,
-    op: ComparisonOp,
-    rightCol: string,
-  ): this;
-  join(
-    table: string,
+  private addJoin(
+    type: JoinType,
+    tableOrSubquery: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     opOrRightCol: string,
     rightCol?: string,
   ): this {
     const op = (rightCol !== undefined ? opOrRightCol : '=') as ComparisonOp;
     const rCol = rightCol !== undefined ? rightCol : opOrRightCol;
-    this.joins.push({
-      type: 'inner',
-      table,
-      leftCol,
-      op,
-      rightCol: rCol,
-    });
-    notifyLiveQueryTableRead(this.db, table);
+    if (isSubquerySelectSpec(tableOrSubquery)) {
+      this.joins.push({
+        type,
+        table: tableOrSubquery.as,
+        subquery: tableOrSubquery.subquery,
+        leftCol,
+        op,
+        rightCol: rCol,
+      });
+      this.assertSubqueryDepth();
+      notifyLiveQueryTableRead(
+        this.db,
+        tableOrSubquery.subquery.getReferencedTables(),
+      );
+    } else if (isQueryBuilder(tableOrSubquery)) {
+      this.joins.push({
+        type,
+        table: `__subquery_${this.joins.length}__`,
+        subquery: tableOrSubquery,
+        leftCol,
+        op,
+        rightCol: rCol,
+      });
+      this.assertSubqueryDepth();
+      notifyLiveQueryTableRead(this.db, tableOrSubquery.getReferencedTables());
+    } else {
+      this.joins.push({
+        type,
+        table: tableOrSubquery,
+        leftCol,
+        op,
+        rightCol: rCol,
+      });
+      notifyLiveQueryTableRead(this.db, tableOrSubquery);
+    }
     return this;
   }
 
+  join(
+    table: string | QueryBuilder | SubquerySelectSpec,
+    leftCol: string,
+    rightCol: string,
+  ): this;
+  join(
+    table: string | QueryBuilder | SubquerySelectSpec,
+    leftCol: string,
+    op: ComparisonOp,
+    rightCol: string,
+  ): this;
+  join(
+    table: string | QueryBuilder | SubquerySelectSpec,
+    leftCol: string,
+    opOrRightCol: string,
+    rightCol?: string,
+  ): this {
+    return this.addJoin('inner', table, leftCol, opOrRightCol, rightCol);
+  }
+
   innerJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     rightCol: string,
   ): this;
   innerJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     op: ComparisonOp,
     rightCol: string,
   ): this;
   innerJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     opOrRightCol: string,
     rightCol?: string,
   ): this {
-    return this.join(table, leftCol, opOrRightCol as any, rightCol as any);
+    return this.addJoin('inner', table, leftCol, opOrRightCol, rightCol);
   }
 
   leftJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     rightCol: string,
   ): this;
   leftJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     op: ComparisonOp,
     rightCol: string,
   ): this;
   leftJoin(
-    table: string,
+    table: string | QueryBuilder | SubquerySelectSpec,
     leftCol: string,
     opOrRightCol: string,
     rightCol?: string,
   ): this {
-    const op = (rightCol !== undefined ? opOrRightCol : '=') as ComparisonOp;
-    const rCol = rightCol !== undefined ? rightCol : opOrRightCol;
-    this.joins.push({
-      type: 'left',
-      table,
-      leftCol,
-      op,
-      rightCol: rCol,
-    });
-    notifyLiveQueryTableRead(this.db, table);
-    return this;
+    return this.addJoin('left', table, leftCol, opOrRightCol, rightCol);
   }
 
   /**
@@ -722,9 +787,11 @@ export class QueryBuilder {
     return JSON.stringify(
       {
         from: this.sourceSubquery ?? this.tableName,
+        sourceAlias: this.sourceAlias,
         joins: this.joins.map((j) => ({
           type: j.type,
           table: j.table,
+          subquery: j.subquery,
           leftCol: j.leftCol,
           op: j.op,
           rightCol: j.rightCol,
@@ -1575,7 +1642,7 @@ export class QueryBuilder {
     this.selectFields.push(...fields);
     this.assertSubqueryDepth();
 
-    // Auto-register aggregate functions into aggExprs if present
+    // Auto-register aggregate functions into aggExprs if present (including nested aggregates)
     for (const f of fields) {
       if (f.expr && f.expr.type === 'fn') {
         const fnName = f.expr.name.toLowerCase();
@@ -1594,6 +1661,34 @@ export class QueryBuilder {
               expr: aggArgExpr,
               alias: f.alias,
             });
+          }
+          continue;
+        }
+        // Expression-wrapped aggregate (e.g. `round(avg(salary))`)
+        for (const agg of extractAggregatesFromExpr(f.expr)) {
+          const already = this.aggExprs.some(
+            (a) =>
+              a.func === agg.func &&
+              a.colName === agg.colName &&
+              Boolean(a.expr) === Boolean(agg.expr),
+          );
+          if (!already) {
+            agg.fromHaving = true;
+            this.aggExprs.push(agg);
+          }
+        }
+      } else if (f.expr && f.expr.type === 'binary') {
+        // Binary-wrapped aggregate (e.g. `sum(salary) * 2`)
+        for (const agg of extractAggregatesFromExpr(f.expr)) {
+          const already = this.aggExprs.some(
+            (a) =>
+              a.func === agg.func &&
+              a.colName === agg.colName &&
+              Boolean(a.expr) === Boolean(agg.expr),
+          );
+          if (!already) {
+            agg.fromHaving = true;
+            this.aggExprs.push(agg);
           }
         }
       } else if (typeof f.fn === 'string') {
@@ -1622,7 +1717,11 @@ export class QueryBuilder {
     const targetDb = overrideDb ?? this.db;
     const cloned = new QueryBuilder(
       targetDb,
-      this.sourceSubquery ? this.sourceSubquery.clone(targetDb) : this.tableName,
+      this.sourceSubquery
+        ? this.sourceAlias
+          ? { subquery: this.sourceSubquery.clone(targetDb), as: this.sourceAlias }
+          : this.sourceSubquery.clone(targetDb)
+        : this.tableName,
     );
     const cloneFilter = (f: QueryFilter): QueryFilter => ({
       ...f,
@@ -1647,7 +1746,10 @@ export class QueryBuilder {
     cloned.groupKeys = this.groupKeys.map((k) => ({ ...k }));
     cloned.aggExprs = this.aggExprs.map((a) => ({ ...a }));
     cloned.havingFilters = this.havingFilters.map(cloneFilter);
-    cloned.joins = this.joins.map((j) => ({ ...j }));
+    cloned.joins = this.joins.map((j) => ({
+      ...j,
+      subquery: j.subquery ? j.subquery.clone(targetDb) : undefined,
+    }));
     cloned.planner = this.planner;
     return cloned;
   }
@@ -1672,29 +1774,34 @@ export class QueryBuilder {
   private substituteExpr(
     expr: ExprNode,
     aliasMap: Map<string, ExprNode>,
+    sourceAlias?: string,
   ): ExprNode {
     if (expr.type === 'col') {
       if (expr.name === '*') return expr;
-      const shortName = expr.name.includes('.')
-        ? expr.name.slice(expr.name.lastIndexOf('.') + 1)
-        : expr.name;
-      const mapped = aliasMap.get(expr.name) ?? aliasMap.get(shortName);
+      const stripped =
+        sourceAlias && expr.name.startsWith(`${sourceAlias}.`)
+          ? expr.name.slice(sourceAlias.length + 1)
+          : expr.name;
+      const shortName = stripped.includes('.')
+        ? stripped.slice(stripped.lastIndexOf('.') + 1)
+        : stripped;
+      const mapped = aliasMap.get(stripped) ?? aliasMap.get(shortName);
       if (mapped) {
         return this.cloneExprNode(mapped);
       }
-      return { ...expr };
+      return stripped !== expr.name ? { ...expr, name: stripped } : { ...expr };
     }
     if (expr.type === 'binary') {
       return {
         ...expr,
-        left: this.substituteExpr(expr.left, aliasMap),
-        right: this.substituteExpr(expr.right, aliasMap),
+        left: this.substituteExpr(expr.left, aliasMap, sourceAlias),
+        right: this.substituteExpr(expr.right, aliasMap, sourceAlias),
       };
     }
     if (expr.type === 'fn') {
       return {
         ...expr,
-        args: expr.args.map((a) => this.substituteExpr(a, aliasMap)),
+        args: expr.args.map((a) => this.substituteExpr(a, aliasMap, sourceAlias)),
       };
     }
     return { ...expr };
@@ -1704,19 +1811,24 @@ export class QueryBuilder {
     colName: string | undefined,
     expr: ExprNode | undefined,
     aliasMap: Map<string, ExprNode>,
+    sourceAlias?: string,
   ): { colName?: string; expr?: ExprNode } {
     if (expr) {
-      const sub = this.substituteExpr(expr, aliasMap);
+      const sub = this.substituteExpr(expr, aliasMap, sourceAlias);
       if (sub.type === 'col') {
         return { colName: sub.name, expr: sub };
       }
       return { expr: sub };
     }
     if (colName) {
-      const shortName = colName.includes('.')
-        ? colName.slice(colName.lastIndexOf('.') + 1)
-        : colName;
-      const mapped = aliasMap.get(colName) ?? aliasMap.get(shortName);
+      const stripped =
+        sourceAlias && colName.startsWith(`${sourceAlias}.`)
+          ? colName.slice(sourceAlias.length + 1)
+          : colName;
+      const shortName = stripped.includes('.')
+        ? stripped.slice(stripped.lastIndexOf('.') + 1)
+        : stripped;
+      const mapped = aliasMap.get(stripped) ?? aliasMap.get(shortName);
       if (mapped) {
         const cloned = this.cloneExprNode(mapped);
         if (cloned.type === 'col') {
@@ -1724,7 +1836,7 @@ export class QueryBuilder {
         }
         return { expr: cloned };
       }
-      return { colName };
+      return { colName: stripped };
     }
     return { colName, expr };
   }
@@ -1732,17 +1844,20 @@ export class QueryBuilder {
   private substituteFilter(
     filter: QueryFilter,
     aliasMap: Map<string, ExprNode>,
+    sourceAlias?: string,
   ): QueryFilter {
     if (filter.type === 'and' || filter.type === 'or') {
       return {
         ...filter,
-        children: filter.children?.map((c) => this.substituteFilter(c, aliasMap)),
+        children: filter.children?.map((c) =>
+          this.substituteFilter(c, aliasMap, sourceAlias),
+        ),
       };
     }
     if (filter.type === 'not' && filter.child) {
       return {
         ...filter,
-        child: this.substituteFilter(filter.child, aliasMap),
+        child: this.substituteFilter(filter.child, aliasMap, sourceAlias),
       };
     }
     if (filter.type === 'exists') {
@@ -1752,11 +1867,19 @@ export class QueryBuilder {
       filter.colName,
       filter.expr,
       aliasMap,
+      sourceAlias,
     );
+    let nextValue = filter.value;
+    if (filter.type === 'cmp' && this.isRhsExprValue(filter.value)) {
+      const rawNode: ExprNode =
+        'node' in filter.value ? filter.value.node : filter.value;
+      nextValue = this.substituteExpr(rawNode, aliasMap, sourceAlias);
+    }
     return {
       ...filter,
       colName: subTarget.colName,
       expr: subTarget.expr,
+      value: nextValue,
     };
   }
 
@@ -1795,21 +1918,67 @@ export class QueryBuilder {
       aliasMap.set(f.alias, expr);
     }
 
+    const srcAlias = this.sourceAlias;
+    const stripSrcAlias = (name: string): string =>
+      srcAlias && name.startsWith(`${srcAlias}.`)
+        ? name.slice(srcAlias.length + 1)
+        : name;
+
     // Verify that any outer aggregate or groupBy references a simple column
+    const isComputedAlias = (name: string): boolean => {
+      const stripped = stripSrcAlias(name);
+      const shortName = stripped.includes('.')
+        ? stripped.slice(stripped.lastIndexOf('.') + 1)
+        : stripped;
+      const mapped = aliasMap.get(stripped) ?? aliasMap.get(shortName);
+      return Boolean(mapped && mapped.type !== 'col');
+    };
+    const exprUsesComputedAlias = (expr: ExprNode | undefined): boolean => {
+      if (!expr) return false;
+      if (expr.type === 'col') return isComputedAlias(expr.name);
+      if (expr.type === 'binary') {
+        return (
+          exprUsesComputedAlias(expr.left) || exprUsesComputedAlias(expr.right)
+        );
+      }
+      if (expr.type === 'fn') {
+        return expr.args.some(exprUsesComputedAlias);
+      }
+      return false;
+    };
     for (const agg of this.aggExprs) {
-      if (agg.colName) {
-        const shortName = agg.colName.includes('.')
-          ? agg.colName.slice(agg.colName.lastIndexOf('.') + 1)
-          : agg.colName;
-        const mapped = aliasMap.get(agg.colName) ?? aliasMap.get(shortName);
-        if (mapped && mapped.type !== 'col') {
-          return null;
-        }
+      if (agg.colName && isComputedAlias(agg.colName)) {
+        return null;
+      }
+      if (agg.expr && exprUsesComputedAlias(agg.expr)) {
+        return null;
       }
     }
     for (const gk of this.groupKeys) {
-      const subTarget = this.substituteColOrExpr(gk.colName, gk.expr, aliasMap);
+      const subTarget = this.substituteColOrExpr(
+        gk.colName,
+        gk.expr,
+        aliasMap,
+        srcAlias,
+      );
       if (!subTarget.colName && subTarget.expr && subTarget.expr.type !== 'col') {
+        return null;
+      }
+    }
+    // Bail out if outer correlated subqueries reference a computed inner alias or sourceAlias
+    const hasComputedAlias = Array.from(aliasMap.values()).some(
+      (e) => e.type !== 'col',
+    );
+    if (hasComputedAlias || srcAlias) {
+      const outerTables = new Set<string>([inner.tableName]);
+      if (srcAlias) outerTables.add(srcAlias);
+      if (
+        this.filters.some((f) => this.filterContainsCorrelatedSubquery(f, outerTables)) ||
+        this.havingFilters.some((f) => this.filterContainsCorrelatedSubquery(f, outerTables)) ||
+        this.selectFields.some(
+          (f) => f.subquery && this.isSubqueryCorrelated(f.subquery, outerTables),
+        )
+      ) {
         return null;
       }
     }
@@ -1818,7 +1987,7 @@ export class QueryBuilder {
     flattened.planner = this.planner ?? inner.planner;
     flattened.filters = [
       ...inner.filters.map((f) => ({ ...f })),
-      ...this.filters.map((f) => this.substituteFilter(f, aliasMap)),
+      ...this.filters.map((f) => this.substituteFilter(f, aliasMap, srcAlias)),
     ];
 
     if (this.selectFields.length > 0) {
@@ -1828,7 +1997,7 @@ export class QueryBuilder {
         }
         const rawExpr: ExprNode =
           f.expr ?? { type: 'col', name: f.sourceCol ?? f.alias };
-        const subExpr = this.substituteExpr(rawExpr, aliasMap);
+        const subExpr = this.substituteExpr(rawExpr, aliasMap, srcAlias);
         return {
           alias: f.alias,
           expr: subExpr,
@@ -1850,7 +2019,12 @@ export class QueryBuilder {
 
     if (this.orderKeys.length > 0) {
       flattened.orderKeys = this.orderKeys.map((k) => {
-        const subTarget = this.substituteColOrExpr(k.colName, k.expr, aliasMap);
+        const subTarget = this.substituteColOrExpr(
+          k.colName,
+          k.expr,
+          aliasMap,
+          srcAlias,
+        );
         return {
           ...k,
           colName: subTarget.colName,
@@ -1868,27 +2042,36 @@ export class QueryBuilder {
     }
 
     flattened.groupKeys = this.groupKeys.map((gk) => {
-      const subTarget = this.substituteColOrExpr(gk.colName, gk.expr, aliasMap);
+      const subTarget = this.substituteColOrExpr(
+        gk.colName,
+        gk.expr,
+        aliasMap,
+        srcAlias,
+      );
       return {
         colName: subTarget.colName,
         expr: subTarget.expr,
       };
     });
     flattened.groupCols = this.groupCols.map((gc) => {
-      const mapped = aliasMap.get(gc);
-      return mapped && mapped.type === 'col' ? mapped.name : gc;
+      const stripped = stripSrcAlias(gc);
+      const mapped = aliasMap.get(stripped);
+      return mapped && mapped.type === 'col' ? mapped.name : stripped;
     });
     flattened.aggExprs = this.aggExprs.map((agg) => {
-      if (agg.colName) {
-        const mapped = aliasMap.get(agg.colName);
-        if (mapped && mapped.type === 'col') {
-          return { ...agg, colName: mapped.name };
-        }
+      const nextAgg = { ...agg };
+      if (nextAgg.colName) {
+        const stripped = stripSrcAlias(nextAgg.colName);
+        const mapped = aliasMap.get(stripped);
+        nextAgg.colName = mapped && mapped.type === 'col' ? mapped.name : stripped;
       }
-      return { ...agg };
+      if (nextAgg.expr) {
+        nextAgg.expr = this.substituteExpr(nextAgg.expr, aliasMap, srcAlias);
+      }
+      return nextAgg;
     });
     flattened.havingFilters = this.havingFilters.map((f) =>
-      this.substituteFilter(f, aliasMap),
+      this.substituteFilter(f, aliasMap, srcAlias),
     );
     flattened.limitCount = this.limitCount;
     flattened.offsetCount = this.offsetCount;
@@ -1896,15 +2079,45 @@ export class QueryBuilder {
     return flattened;
   }
 
+  private getQueryTables(qb: QueryBuilder): Set<string> {
+    const tables = new Set<string>();
+    if (qb.tableName && qb.tableName !== '__subquery__') {
+      tables.add(qb.tableName);
+    }
+    for (const j of qb.joins) {
+      if (j.table) tables.add(j.table);
+    }
+    return tables;
+  }
+
+  private isColRefOuter(
+    colName: string,
+    innerTables: Set<string>,
+    outerTables?: Set<string>,
+  ): boolean {
+    if (!colName.includes('.')) return false;
+    const prefix = colName.slice(0, colName.indexOf('.'));
+    if (prefix === 'outer') return true;
+    if (!innerTables.has(prefix)) {
+      return outerTables ? outerTables.has(prefix) : true;
+    }
+    return false;
+  }
+
   private exprReferencesOuter(
     expr: ExprNode | undefined,
     innerTables: Set<string>,
+    outerTables?: Set<string>,
+    allowSelfQualifiedOuter: boolean = false,
   ): boolean {
     if (!expr) return false;
     if (expr.type === 'col') {
-      if (expr.name.includes('.')) {
+      if (this.isColRefOuter(expr.name, innerTables, outerTables)) {
+        return true;
+      }
+      if (allowSelfQualifiedOuter && expr.name.includes('.') && outerTables) {
         const prefix = expr.name.slice(0, expr.name.indexOf('.'));
-        if (prefix === 'outer' || !innerTables.has(prefix)) {
+        if (outerTables.has(prefix)) {
           return true;
         }
       }
@@ -1912,101 +2125,187 @@ export class QueryBuilder {
     }
     if (expr.type === 'binary') {
       return (
-        this.exprReferencesOuter(expr.left, innerTables) ||
-        this.exprReferencesOuter(expr.right, innerTables)
+        this.exprReferencesOuter(expr.left, innerTables, outerTables, allowSelfQualifiedOuter) ||
+        this.exprReferencesOuter(expr.right, innerTables, outerTables, allowSelfQualifiedOuter)
       );
     }
     if (expr.type === 'fn') {
-      return expr.args.some((a) => this.exprReferencesOuter(a, innerTables));
+      return expr.args.some((a) =>
+        this.exprReferencesOuter(a, innerTables, outerTables, allowSelfQualifiedOuter),
+      );
     }
     return false;
+  }
+
+  private isRhsExprValue(val: unknown): val is ExpressionBuilder | ExprNode {
+    return Boolean(
+      val instanceof ExpressionBuilder ||
+        (typeof val === 'object' &&
+          val !== null &&
+          !isQueryBuilder(val) &&
+          ('node' in val || 'type' in val)),
+    );
+  }
+
+  private exprContainsCol(expr: ExprNode | undefined): boolean {
+    if (!expr) return false;
+    if (expr.type === 'col') return true;
+    if (expr.type === 'binary') {
+      return this.exprContainsCol(expr.left) || this.exprContainsCol(expr.right);
+    }
+    if (expr.type === 'fn') {
+      return expr.args.some((a) => this.exprContainsCol(a));
+    }
+    return false;
+  }
+
+  private getNestedOuterTables(
+    innerTables: Set<string>,
+    outerTables?: Set<string>,
+  ): Set<string> | undefined {
+    if (!outerTables) return undefined;
+    return new Set(
+      Array.from(outerTables).filter((t) => !innerTables.has(t)),
+    );
   }
 
   private filterIsCorrelatedWithOuter(
     filter: QueryFilter,
     innerTables: Set<string>,
+    outerTables?: Set<string>,
   ): boolean {
     if (filter.type === 'and' || filter.type === 'or') {
       return (
         filter.children?.some((c) =>
-          this.filterIsCorrelatedWithOuter(c, innerTables),
+          this.filterIsCorrelatedWithOuter(c, innerTables, outerTables),
         ) ?? false
       );
     }
     if (filter.type === 'not' && filter.child) {
-      return this.filterIsCorrelatedWithOuter(filter.child, innerTables);
+      return this.filterIsCorrelatedWithOuter(filter.child, innerTables, outerTables);
     }
     if (filter.type === 'cmp') {
-      if (
-        filter.value instanceof ExpressionBuilder ||
-        (typeof filter.value === 'object' &&
-          filter.value !== null &&
-          !isQueryBuilder(filter.value) &&
-          ('node' in filter.value || 'type' in filter.value))
-      ) {
-        return true;
+      if (this.isRhsExprValue(filter.value)) {
+        const valNode: ExprNode =
+          'node' in filter.value ? filter.value.node : filter.value;
+        // Self-correlation (e.g. `where('dept', '=', col('employees.dept'))` or
+        // `where(col('salary').mul(2), '>', col('employees.salary'))`)
+        const lhsUnqualified = !filter.colName?.includes('.');
+        if (
+          this.exprReferencesOuter(
+            valNode,
+            innerTables,
+            outerTables,
+            lhsUnqualified || !outerTables,
+          )
+        ) {
+          return true;
+        }
+        // Preserve legacy behavior when outerTables is not supplied and RHS explicitly uses a table prefix
+        if (
+          !outerTables &&
+          valNode.type === 'col' &&
+          valNode.name.includes('.')
+        ) {
+          return true;
+        }
       }
-      if (filter.subquery && isQueryBuilder(filter.subquery)) {
-        if (this.isSubqueryCorrelated(filter.subquery)) return true;
+      const nestedSub =
+        filter.subquery && isQueryBuilder(filter.subquery)
+          ? filter.subquery
+          : isQueryBuilder(filter.value)
+            ? filter.value
+            : undefined;
+      if (nestedSub) {
+        const nestedOuter = this.getNestedOuterTables(innerTables, outerTables);
+        if (!nestedOuter || nestedOuter.size > 0) {
+          if (this.isSubqueryCorrelated(nestedSub, nestedOuter)) return true;
+        }
       }
     }
     if (filter.type === 'in' || filter.type === 'exists') {
       if (filter.subquery && isQueryBuilder(filter.subquery)) {
-        if (this.isSubqueryCorrelated(filter.subquery)) return true;
+        const nestedOuter = this.getNestedOuterTables(innerTables, outerTables);
+        if (!nestedOuter || nestedOuter.size > 0) {
+          if (this.isSubqueryCorrelated(filter.subquery, nestedOuter)) return true;
+        }
       }
     }
-    if (filter.colName && filter.colName.includes('.')) {
-      const prefix = filter.colName.slice(0, filter.colName.indexOf('.'));
-      if (prefix === 'outer' || !innerTables.has(prefix)) {
+    if (filter.colName && this.isColRefOuter(filter.colName, innerTables, outerTables)) {
+      return true;
+    }
+    if (this.exprReferencesOuter(filter.expr, innerTables, outerTables, false)) {
+      return true;
+    }
+    // Check raw binary expression for self-correlation (e.g. `where('salary > employees.salary')`)
+    if (filter.type === 'expr' && filter.expr?.type === 'binary') {
+      const lhsUnqual = !this.exprReferencesOuter(filter.expr.left, innerTables, outerTables, true);
+      if (lhsUnqual && this.exprReferencesOuter(filter.expr.right, innerTables, outerTables, true)) {
         return true;
       }
-    }
-    if (this.exprReferencesOuter(filter.expr, innerTables)) {
-      return true;
     }
     return false;
   }
 
-  private isSubqueryCorrelated(sub: QueryBuilder): boolean {
-    const innerTables = new Set<string>([sub.tableName]);
-    for (const j of sub.joins) {
-      innerTables.add(j.table);
-    }
+  private isSubqueryCorrelated(
+    sub: QueryBuilder,
+    outerTables?: Set<string>,
+  ): boolean {
+    const innerTables = this.getQueryTables(sub);
     if (
-      sub.filters.some((f) => this.filterIsCorrelatedWithOuter(f, innerTables))
+      sub.filters.some((f) =>
+        this.filterIsCorrelatedWithOuter(f, innerTables, outerTables),
+      )
     ) {
       return true;
     }
     if (
       sub.havingFilters.some((f) =>
-        this.filterIsCorrelatedWithOuter(f, innerTables),
+        this.filterIsCorrelatedWithOuter(f, innerTables, outerTables),
       )
     ) {
-      return true;
-    }
-    if (sub.sourceSubquery && this.isSubqueryCorrelated(sub.sourceSubquery)) {
       return true;
     }
     if (
-      sub.selectFields.some(
-        (f) => f.subquery && this.isSubqueryCorrelated(f.subquery),
-      )
+      sub.sourceSubquery &&
+      this.isSubqueryCorrelated(sub.sourceSubquery, outerTables)
     ) {
       return true;
+    }
+    for (const j of sub.joins) {
+      if (j.subquery && this.isSubqueryCorrelated(j.subquery, outerTables)) {
+        return true;
+      }
+    }
+    const nestedOuter = this.getNestedOuterTables(innerTables, outerTables);
+    for (const f of sub.selectFields) {
+      if (f.expr && this.exprReferencesOuter(f.expr, innerTables, outerTables, false)) {
+        return true;
+      }
+      if (
+        f.subquery &&
+        (!nestedOuter || nestedOuter.size > 0) &&
+        this.isSubqueryCorrelated(f.subquery, nestedOuter)
+      ) {
+        return true;
+      }
     }
     return false;
   }
 
-  private filterContainsCorrelatedSubquery(filter: QueryFilter): boolean {
+  private filterContainsCorrelatedSubquery(
+    filter: QueryFilter,
+    outerTables?: Set<string>,
+  ): boolean {
     if (filter.type === 'and' || filter.type === 'or') {
       return (
         filter.children?.some((c) =>
-          this.filterContainsCorrelatedSubquery(c),
+          this.filterContainsCorrelatedSubquery(c, outerTables),
         ) ?? false
       );
     }
     if (filter.type === 'not' && filter.child) {
-      return this.filterContainsCorrelatedSubquery(filter.child);
+      return this.filterContainsCorrelatedSubquery(filter.child, outerTables);
     }
     const sub =
       filter.subquery && isQueryBuilder(filter.subquery)
@@ -2014,23 +2313,87 @@ export class QueryBuilder {
         : isQueryBuilder(filter.value)
           ? filter.value
           : undefined;
-    if (sub && this.isSubqueryCorrelated(sub)) {
+    if (sub && this.isSubqueryCorrelated(sub, outerTables)) {
       return true;
     }
     return false;
   }
 
+  private collectOuterRefCols(
+    sub: QueryBuilder,
+    outerTables: Set<string>,
+    out: Set<string>,
+  ): void {
+    const innerTables = this.getQueryTables(sub);
+    const visitExpr = (expr: ExprNode | undefined, allowSelfQual: boolean) => {
+      if (!expr) return;
+      if (expr.type === 'col') {
+        if (
+          this.isColRefOuter(expr.name, innerTables, outerTables) ||
+          (allowSelfQual &&
+            expr.name.includes('.') &&
+            outerTables.has(expr.name.slice(0, expr.name.indexOf('.'))))
+        ) {
+          out.add(expr.name);
+        }
+      } else if (expr.type === 'binary') {
+        visitExpr(expr.left, allowSelfQual);
+        visitExpr(expr.right, allowSelfQual);
+      } else if (expr.type === 'fn') {
+        for (const a of expr.args) visitExpr(a, allowSelfQual);
+      }
+    };
+    const nestedOuter = this.getNestedOuterTables(innerTables, outerTables)!;
+    const visitFilter = (f: QueryFilter) => {
+      if (f.type === 'and' || f.type === 'or') {
+        for (const c of f.children ?? []) visitFilter(c);
+        return;
+      }
+      if (f.type === 'not' && f.child) {
+        visitFilter(f.child);
+        return;
+      }
+      if (f.colName && this.isColRefOuter(f.colName, innerTables, outerTables)) {
+        out.add(f.colName);
+      }
+      visitExpr(f.expr, false);
+      if (f.type === 'expr' && f.expr?.type === 'binary') {
+        visitExpr(f.expr.right, true);
+      }
+      if (f.type === 'cmp' && this.isRhsExprValue(f.value)) {
+        const valNode: ExprNode = 'node' in f.value ? f.value.node : f.value;
+        const lhsUnqual = !f.colName?.includes('.');
+        visitExpr(valNode, lhsUnqual);
+      }
+      if (nestedOuter.size > 0) {
+        if (f.subquery && isQueryBuilder(f.subquery)) {
+          this.collectOuterRefCols(f.subquery, nestedOuter, out);
+        }
+        if (isQueryBuilder(f.value)) {
+          this.collectOuterRefCols(f.value, nestedOuter, out);
+        }
+      }
+    };
+    for (const f of sub.filters) visitFilter(f);
+    for (const f of sub.havingFilters) visitFilter(f);
+    if (sub.sourceSubquery) {
+      this.collectOuterRefCols(sub.sourceSubquery, outerTables, out);
+    }
+    for (const j of sub.joins) {
+      if (j.subquery) {
+        this.collectOuterRefCols(j.subquery, outerTables, out);
+      }
+    }
+    for (const f of sub.selectFields) {
+      if (f.expr) visitExpr(f.expr, false);
+      if (f.subquery && nestedOuter.size > 0) {
+        this.collectOuterRefCols(f.subquery, nestedOuter, out);
+      }
+    }
+  }
+
   private getRowValue(row: DbRow, colRef: string): any {
-    if (Object.hasOwn(row, colRef)) return row[colRef];
-    if (colRef.startsWith('outer.')) {
-      const stripped = colRef.slice('outer.'.length);
-      if (Object.hasOwn(row, stripped)) return row[stripped];
-    }
-    if (colRef.includes('.')) {
-      const short = colRef.slice(colRef.lastIndexOf('.') + 1);
-      if (Object.hasOwn(row, short)) return row[short];
-    }
-    return undefined;
+    return getRowValueHelper(row, colRef);
   }
 
   private bindOuterRowToExpr(
@@ -2038,6 +2401,8 @@ export class QueryBuilder {
     outerRow: DbRow,
     innerTables: Set<string>,
     forceOuterResolution: boolean = false,
+    outerTables?: Set<string>,
+    allowSelfQualifiedOuter: boolean = false,
   ): ExprNode {
     if (expr.type === 'col') {
       if (forceOuterResolution) {
@@ -2046,14 +2411,18 @@ export class QueryBuilder {
           value: this.getRowValue(outerRow, expr.name) ?? null,
         };
       }
-      if (expr.name.includes('.')) {
-        const prefix = expr.name.slice(0, expr.name.indexOf('.'));
-        if (prefix === 'outer' || !innerTables.has(prefix)) {
-          return {
-            type: 'literal',
-            value: this.getRowValue(outerRow, expr.name) ?? null,
-          };
-        }
+      const isOuter =
+        this.isColRefOuter(expr.name, innerTables, outerTables) ||
+        (allowSelfQualifiedOuter &&
+          expr.name.includes('.') &&
+          Boolean(
+            outerTables?.has(expr.name.slice(0, expr.name.indexOf('.'))),
+          ));
+      if (isOuter) {
+        return {
+          type: 'literal',
+          value: this.getRowValue(outerRow, expr.name) ?? null,
+        };
       }
       return { ...expr };
     }
@@ -2065,12 +2434,16 @@ export class QueryBuilder {
           outerRow,
           innerTables,
           forceOuterResolution,
+          outerTables,
+          allowSelfQualifiedOuter,
         ),
         right: this.bindOuterRowToExpr(
           expr.right,
           outerRow,
           innerTables,
           forceOuterResolution,
+          outerTables,
+          allowSelfQualifiedOuter,
         ),
       };
     }
@@ -2083,6 +2456,8 @@ export class QueryBuilder {
             outerRow,
             innerTables,
             forceOuterResolution,
+            outerTables,
+            allowSelfQualifiedOuter,
           ),
         ),
       };
@@ -2090,53 +2465,230 @@ export class QueryBuilder {
     return { ...expr };
   }
 
+  private flipComparisonOp(op: ComparisonOp): ComparisonOp {
+    if (op === '<') return '>';
+    if (op === '>') return '<';
+    if (op === '<=') return '>=';
+    if (op === '>=') return '<=';
+    return op;
+  }
+
   private bindOuterRowToFilter(
     filter: QueryFilter,
     outerRow: DbRow,
     innerTables: Set<string>,
+    outerTables?: Set<string>,
   ): QueryFilter {
     if (filter.type === 'and' || filter.type === 'or') {
       return {
         ...filter,
         children: filter.children?.map((c) =>
-          this.bindOuterRowToFilter(c, outerRow, innerTables),
+          this.bindOuterRowToFilter(c, outerRow, innerTables, outerTables),
         ),
       };
     }
     if (filter.type === 'not' && filter.child) {
+      const boundChild = this.bindOuterRowToFilter(
+        filter.child,
+        outerRow,
+        innerTables,
+        outerTables,
+      );
+      // SQL 3VL: NOT (UNKNOWN) must remain FALSE/UNKNOWN, never flip to TRUE
+      if ((boundChild as any).__unknown) {
+        return boundChild;
+      }
       return {
         ...filter,
-        child: this.bindOuterRowToFilter(filter.child, outerRow, innerTables),
+        child: boundChild,
       };
     }
 
-    let boundExpr = filter.expr
-      ? this.bindOuterRowToExpr(filter.expr, outerRow, innerTables, false)
+    const boundExpr = filter.expr
+      ? this.bindOuterRowToExpr(
+          filter.expr,
+          outerRow,
+          innerTables,
+          false,
+          outerTables,
+          false,
+        )
       : undefined;
 
-    if (filter.type === 'cmp') {
-      if (
-        filter.value instanceof ExpressionBuilder ||
-        (typeof filter.value === 'object' &&
-          filter.value !== null &&
-          !isQueryBuilder(filter.value) &&
-          ('node' in filter.value || 'type' in filter.value))
-      ) {
-        const valNode: ExprNode =
-          'node' in filter.value ? filter.value.node : filter.value;
+    // For nested subqueries, only bind columns belonging to `outerTables` (leave inner/middle refs intact)
+    const nestedOuterTables = this.getNestedOuterTables(innerTables, outerTables);
+
+    // Bind correlated LEFT-hand column references (e.g. `where('employees.id', '=', col('orders.emp_id'))`)
+    if (
+      filter.colName &&
+      this.isColRefOuter(filter.colName, innerTables, outerTables)
+    ) {
+      const outerVal = this.getRowValue(outerRow, filter.colName);
+      if (filter.type === 'in') {
+        if (filter.subquery && isQueryBuilder(filter.subquery)) {
+          return {
+            type: 'in',
+            expr: { type: 'literal', value: outerVal ?? null },
+            subquery: this.bindOuterRowToSubquery(
+              filter.subquery,
+              outerRow,
+              nestedOuterTables,
+            ),
+            notIn: filter.notIn,
+          };
+        }
+        if (outerVal === null || outerVal === undefined) {
+          return { type: 'in', values: [], notIn: false, __unknown: true } as any;
+        }
+        const vals = filter.values ?? [];
+        if (filter.notIn && vals.some((v) => v === null || v === undefined)) {
+          return { type: 'in', values: [], notIn: false, __unknown: true } as any;
+        }
+        const matched = vals.some((v) => valuesEqualSql(outerVal, v));
+        const res = filter.notIn ? !matched : matched;
+        return { type: 'in', values: [], notIn: res };
+      }
+      if (filter.type === 'cmp') {
+        if (outerVal === null || outerVal === undefined) {
+          return { type: 'in', values: [], notIn: false, __unknown: true } as any;
+        }
+        const rhsSub =
+          filter.subquery && isQueryBuilder(filter.subquery)
+            ? filter.subquery
+            : isQueryBuilder(filter.value)
+              ? filter.value
+              : undefined;
+        if (rhsSub) {
+          const boundSub = this.bindOuterRowToSubquery(
+            rhsSub,
+            outerRow,
+            nestedOuterTables,
+          );
+          return {
+            type: 'cmp',
+            expr: { type: 'literal', value: outerVal },
+            op: filter.op ?? '=',
+            subquery: boundSub,
+            value: boundSub,
+          };
+        }
+        if (this.isRhsExprValue(filter.value)) {
+          const valNode: ExprNode =
+            'node' in filter.value ? filter.value.node : filter.value;
+          const resolvedRhs = this.bindOuterRowToExpr(
+            valNode,
+            outerRow,
+            innerTables,
+            false,
+            outerTables,
+            false,
+          );
+          if (resolvedRhs.type === 'col') {
+            return {
+              type: 'cmp',
+              colName: resolvedRhs.name,
+              op: this.flipComparisonOp(filter.op ?? '='),
+              value: outerVal,
+            };
+          }
+          if (resolvedRhs.type === 'literal') {
+            if (resolvedRhs.value === null || resolvedRhs.value === undefined) {
+              return { type: 'in', values: [], notIn: false, __unknown: true } as any;
+            }
+            const match = evalComparisonOp(
+              outerVal,
+              filter.op ?? '=',
+              resolvedRhs.value,
+              valuesEqualSql,
+              true,
+            );
+            return { type: 'in', values: [], notIn: match };
+          }
+          return {
+            type: 'cmp',
+            expr: resolvedRhs,
+            op: this.flipComparisonOp(filter.op ?? '='),
+            value: outerVal,
+          };
+        }
+        if (filter.value === null || filter.value === undefined) {
+          return { type: 'in', values: [], notIn: false, __unknown: true } as any;
+        }
+        const match = evalComparisonOp(
+          outerVal,
+          filter.op ?? '=',
+          filter.value,
+          valuesEqualSql,
+          true,
+        );
+        return { type: 'in', values: [], notIn: match };
+      }
+      if (filter.type === 'null') {
+        const isNull = outerVal === null || outerVal === undefined;
+        const match = filter.isNull ? isNull : !isNull;
+        return { type: 'in', values: [], notIn: match };
+      }
+    }
+
+    if (
+      filter.type === 'expr' &&
+      boundExpr?.type === 'binary' &&
+      filter.expr?.type === 'binary'
+    ) {
+      const lhsUnqual = !this.exprReferencesOuter(
+        filter.expr.left,
+        innerTables,
+        outerTables,
+        true,
+      );
+      const rightBound = this.bindOuterRowToExpr(
+        filter.expr.right,
+        outerRow,
+        innerTables,
+        false,
+        outerTables,
+        lhsUnqual,
+      );
+      return {
+        ...filter,
+        expr: { ...boundExpr, right: rightBound },
+      };
+    }
+
+    if (filter.type === 'cmp' && this.isRhsExprValue(filter.value)) {
+      const valNode: ExprNode =
+        'node' in filter.value ? filter.value.node : filter.value;
+      const lhsUnqual = !filter.colName?.includes('.');
+      const shouldBindRhs = this.exprReferencesOuter(
+        valNode,
+        innerTables,
+        outerTables,
+        lhsUnqual || !outerTables,
+      );
+      if (shouldBindRhs) {
         const resolvedExpr = this.bindOuterRowToExpr(
           valNode,
           outerRow,
           innerTables,
-          true,
+          !outerTables,
+          outerTables,
+          lhsUnqual,
         );
-        let udfs: any;
-        if (typeof (this.db as any).getUdf === 'function') {
-          udfs = (name: string) => (this.db as any).getUdf(name)?.def?.call;
+        // If inner column references remain (mixed inner+outer RHS), do NOT evaluate against outerRow!
+        if (this.exprContainsCol(resolvedExpr)) {
+          return {
+            ...filter,
+            expr: boundExpr,
+            value: resolvedExpr,
+          };
         }
-        const outerVal = evalExprNode(resolvedExpr, outerRow, udfs);
+        const outerVal = evalExprNode(
+          resolvedExpr,
+          outerRow,
+          this.getUdfDefGetter(),
+        );
         if (outerVal === null || outerVal === undefined) {
-          return { type: 'in', values: [], notIn: false };
+          return { type: 'in', values: [], notIn: false, __unknown: true } as any;
         }
         return {
           ...filter,
@@ -2151,47 +2703,120 @@ export class QueryBuilder {
       expr: boundExpr,
       subquery:
         filter.subquery && isQueryBuilder(filter.subquery)
-          ? this.bindOuterRowToSubquery(filter.subquery, outerRow)
+          ? this.bindOuterRowToSubquery(
+              filter.subquery,
+              outerRow,
+              nestedOuterTables,
+            )
           : filter.subquery,
+      value: isQueryBuilder(filter.value)
+        ? this.bindOuterRowToSubquery(
+            filter.value,
+            outerRow,
+            nestedOuterTables,
+          )
+        : filter.value,
     };
   }
 
   private bindOuterRowToSubquery(
     sub: QueryBuilder,
     outerRow: DbRow,
+    outerTables?: Set<string>,
   ): QueryBuilder {
     const cloned = sub.clone(this.db);
-    const innerTables = new Set<string>([cloned.tableName]);
-    for (const j of cloned.joins) {
-      innerTables.add(j.table);
-    }
+    const innerTables = this.getQueryTables(cloned);
     cloned.filters = cloned.filters.map((f) =>
-      this.bindOuterRowToFilter(f, outerRow, innerTables),
+      this.bindOuterRowToFilter(f, outerRow, innerTables, outerTables),
     );
     cloned.havingFilters = cloned.havingFilters.map((f) =>
-      this.bindOuterRowToFilter(f, outerRow, innerTables),
+      this.bindOuterRowToFilter(f, outerRow, innerTables, outerTables),
     );
     if (cloned.sourceSubquery) {
       cloned.sourceSubquery = this.bindOuterRowToSubquery(
         cloned.sourceSubquery,
         outerRow,
+        outerTables,
       );
     }
+    for (const j of cloned.joins) {
+      if (j.subquery) {
+        j.subquery = this.bindOuterRowToSubquery(
+          j.subquery,
+          outerRow,
+          outerTables,
+        );
+      }
+    }
+    // Recurse into correlated SELECT expressions & subqueries while preserving intermediate table refs
+    const nestedOuterTables = this.getNestedOuterTables(innerTables, outerTables);
+    cloned.selectFields = cloned.selectFields.map((f) => {
+      if (f.subquery) {
+        return {
+          ...f,
+          subquery: this.bindOuterRowToSubquery(
+            f.subquery,
+            outerRow,
+            nestedOuterTables,
+          ),
+        };
+      }
+      if (f.expr) {
+        return {
+          ...f,
+          expr: this.bindOuterRowToExpr(
+            f.expr,
+            outerRow,
+            innerTables,
+            false,
+            outerTables,
+            false,
+          ),
+        };
+      }
+      return f;
+    });
     return cloned;
+  }
+
+  private buildSubqueryMemoKey(
+    sub: QueryBuilder,
+    outerRow: DbRow,
+    outerTables: Set<string>,
+  ): string | null {
+    const refCols = new Set<string>();
+    this.collectOuterRefCols(sub, outerTables, refCols);
+    if (refCols.size === 0) return null;
+    const sorted = Array.from(refCols).sort();
+    const vals = sorted.map((c) => this.getRowValue(outerRow, c));
+    return canonicalTupleKey(vals);
   }
 
   private async evalScalarSubquery(
     sub: QueryBuilder,
     outerRow?: DbRow,
+    outerTables?: Set<string>,
+    memo?: Map<string, any>,
   ): Promise<any> {
+    const isCorr = this.isSubqueryCorrelated(sub, outerTables);
+    let memoKey: string | null = null;
+    if (isCorr && outerRow && outerTables && memo) {
+      memoKey = this.buildSubqueryMemoKey(sub, outerRow, outerTables);
+      if (memoKey !== null && memo.has(memoKey)) {
+        return memo.get(memoKey);
+      }
+    }
     const targetSub =
-      outerRow && this.isSubqueryCorrelated(sub)
-        ? this.bindOuterRowToSubquery(sub, outerRow)
+      outerRow && isCorr
+        ? this.bindOuterRowToSubquery(sub, outerRow, outerTables)
         : sub.clone(this.db);
     const firstRow = await targetSub.first();
-    if (!firstRow) return null;
-    const keys = Object.keys(firstRow);
-    return keys.length > 0 ? firstRow[keys[0]] : null;
+    const keys = firstRow ? Object.keys(firstRow) : [];
+    const result = firstRow && keys.length > 0 ? firstRow[keys[0]] : null;
+    if (memoKey !== null && memo) {
+      memo.set(memoKey, result);
+    }
+    return result;
   }
 
   private async resolveUncorrelatedFilter(
@@ -2216,7 +2841,7 @@ export class QueryBuilder {
       filter.subquery &&
       isQueryBuilder(filter.subquery)
     ) {
-      if (!this.isSubqueryCorrelated(filter.subquery)) {
+      if (!this.isSubqueryCorrelated(filter.subquery, this.getQueryTables(this))) {
         const subRows = await filter.subquery.clone(this.db).toArray();
         const rawVals = subRows.map((r) => {
           const keys = Object.keys(r);
@@ -2252,7 +2877,7 @@ export class QueryBuilder {
     }
 
     if (filter.type === 'exists' && filter.subquery && isQueryBuilder(filter.subquery)) {
-      if (!this.isSubqueryCorrelated(filter.subquery)) {
+      if (!this.isSubqueryCorrelated(filter.subquery, this.getQueryTables(this))) {
         const firstRow = await filter.subquery.clone(this.db).first();
         const exists = firstRow !== null;
         const isTrue = filter.notExists ? !exists : exists;
@@ -2271,7 +2896,7 @@ export class QueryBuilder {
           : isQueryBuilder(filter.value)
             ? filter.value
             : undefined;
-      if (sub && !this.isSubqueryCorrelated(sub)) {
+      if (sub && !this.isSubqueryCorrelated(sub, this.getQueryTables(this))) {
         const scalarVal = await this.evalScalarSubquery(sub);
         if (scalarVal === null || scalarVal === undefined) {
           return {
@@ -2287,6 +2912,34 @@ export class QueryBuilder {
           value: scalarVal,
           subquery: undefined,
         };
+      }
+      if (!sub && this.isRhsExprValue(filter.value)) {
+        const innerTables = this.getQueryTables(this);
+        const valNode: ExprNode =
+          'node' in filter.value ? filter.value.node : filter.value;
+        if (!this.exprReferencesOuter(valNode, innerTables, undefined, false)) {
+          const op = filter.op ?? '=';
+          if (
+            op === '=' ||
+            op === '!=' ||
+            op === '<' ||
+            op === '<=' ||
+            op === '>' ||
+            op === '>='
+          ) {
+            const leftNode: ExprNode =
+              filter.expr ?? { type: 'col', name: filter.colName! };
+            return {
+              type: 'expr',
+              expr: {
+                type: 'binary',
+                op,
+                left: leftNode,
+                right: valNode,
+              },
+            };
+          }
+        }
       }
     }
 
@@ -2308,16 +2961,13 @@ export class QueryBuilder {
     colName?: string,
     expr?: ExprNode,
   ): any {
-    let udfs: any;
-    if (typeof (this.db as any).getUdf === 'function') {
-      udfs = (name: string) => (this.db as any).getUdf(name)?.def?.call;
-    }
-    if (colName && row[colName] !== undefined) {
+    const udfs = this.getUdfDefGetter();
+    if (colName && Object.hasOwn(row, colName) && row[colName] !== undefined) {
       return row[colName];
     }
     if (expr) {
       const defaultAlias = deriveDefaultAlias(expr);
-      if (row[defaultAlias] !== undefined) {
+      if (Object.hasOwn(row, defaultAlias) && row[defaultAlias] !== undefined) {
         return row[defaultAlias];
       }
       return evalExprNode(expr, row, udfs);
@@ -2333,28 +2983,36 @@ export class QueryBuilder {
     op: ComparisonOp | undefined,
     rightVal: any,
   ): boolean {
-    return evalComparisonOp(leftVal, op, rightVal);
+    return evalComparisonOp(leftVal, op, rightVal, valuesEqualSql, true);
   }
 
   private async evalFilterOnRow(
     row: DbRow,
     filter: QueryFilter,
+    outerTables?: Set<string>,
+    memo?: Map<QueryFilter, Map<string, any>>,
   ): Promise<boolean> {
     if (filter.type === 'and') {
       for (const c of filter.children ?? []) {
-        if (!(await this.evalFilterOnRow(row, c))) return false;
+        if (!(await this.evalFilterOnRow(row, c, outerTables, memo))) return false;
       }
       return true;
     }
     if (filter.type === 'or') {
       for (const c of filter.children ?? []) {
-        if (await this.evalFilterOnRow(row, c)) return true;
+        if (await this.evalFilterOnRow(row, c, outerTables, memo)) return true;
       }
       return false;
     }
     if (filter.type === 'not' && filter.child) {
-      // Handle SQL 3VL for null values inside NOT
-      if (filter.child.type === 'cmp' || filter.child.type === 'in') {
+      if ((filter.child as any).__unknown) {
+        return false;
+      }
+      // Handle SQL 3VL for null values inside NOT (skip for constant boolean sentinels)
+      if (
+        (filter.child.type === 'cmp' || filter.child.type === 'in') &&
+        (filter.child.colName || filter.child.expr)
+      ) {
         const leftVal = this.evalFilterTargetValue(
           row,
           filter.child.colName,
@@ -2364,7 +3022,7 @@ export class QueryBuilder {
           return false;
         }
       }
-      return !(await this.evalFilterOnRow(row, filter.child));
+      return !(await this.evalFilterOnRow(row, filter.child, outerTables, memo));
     }
     if (filter.type === 'null') {
       const val = this.evalFilterTargetValue(row, filter.colName, filter.expr);
@@ -2381,11 +3039,30 @@ export class QueryBuilder {
     }
     if (filter.type === 'exists') {
       if (filter.subquery && isQueryBuilder(filter.subquery)) {
-        const bound = this.isSubqueryCorrelated(filter.subquery)
-          ? this.bindOuterRowToSubquery(filter.subquery, row)
-          : filter.subquery.clone(this.db);
-        const firstRow = await bound.first();
-        const exists = firstRow !== null;
+        const activeOuter = outerTables ?? this.getQueryTables(this);
+        const isCorr = this.isSubqueryCorrelated(filter.subquery, activeOuter);
+        let filterMemo = memo?.get(filter);
+        if (isCorr && memo && !filterMemo) {
+          filterMemo = new Map<string, any>();
+          memo.set(filter, filterMemo);
+        }
+        const memoKey =
+          isCorr && filterMemo
+            ? this.buildSubqueryMemoKey(filter.subquery, row, activeOuter)
+            : null;
+        let exists: boolean;
+        if (memoKey !== null && filterMemo?.has(memoKey)) {
+          exists = filterMemo.get(memoKey);
+        } else {
+          const bound = isCorr
+            ? this.bindOuterRowToSubquery(filter.subquery, row, activeOuter)
+            : filter.subquery.clone(this.db);
+          const firstRow = await bound.first();
+          exists = firstRow !== null;
+          if (memoKey !== null && filterMemo) {
+            filterMemo.set(memoKey, exists);
+          }
+        }
         return filter.notExists ? !exists : exists;
       }
       return Boolean(filter.notExists);
@@ -2393,21 +3070,45 @@ export class QueryBuilder {
     if (filter.type === 'in') {
       let values = filter.values ?? [];
       if (filter.subquery && isQueryBuilder(filter.subquery)) {
-        const bound = this.isSubqueryCorrelated(filter.subquery)
-          ? this.bindOuterRowToSubquery(filter.subquery, row)
-          : filter.subquery.clone(this.db);
-        const subRows = await bound.toArray();
-        const rawVals = subRows.map((r) => {
-          const keys = Object.keys(r);
-          return keys.length > 0 ? r[keys[0]] : null;
-        });
-        if (
-          filter.notIn &&
-          rawVals.some((v) => v === null || v === undefined)
-        ) {
+        const activeOuter = outerTables ?? this.getQueryTables(this);
+        const isCorr = this.isSubqueryCorrelated(filter.subquery, activeOuter);
+        let filterMemo = memo?.get(filter);
+        if (isCorr && memo && !filterMemo) {
+          filterMemo = new Map<string, any>();
+          memo.set(filter, filterMemo);
+        }
+        const memoKey =
+          isCorr && filterMemo
+            ? this.buildSubqueryMemoKey(filter.subquery, row, activeOuter)
+            : null;
+        let cached: { values: any[]; hasNull: boolean } | undefined;
+        if (memoKey !== null && filterMemo?.has(memoKey)) {
+          cached = filterMemo.get(memoKey);
+        } else {
+          const bound = isCorr
+            ? this.bindOuterRowToSubquery(filter.subquery, row, activeOuter)
+            : filter.subquery.clone(this.db);
+          const subRows = await bound.toArray();
+          const rawVals = subRows.map((r) => {
+            const keys = Object.keys(r);
+            return keys.length > 0 ? r[keys[0]] : null;
+          });
+          const hasNull = rawVals.some((v) => v === null || v === undefined);
+          const nonNullVals = rawVals.filter((v) => v !== null && v !== undefined);
+          if (nonNullVals.length > MAX_IN_LIST_SIZE) {
+            throw new RangeError(
+              `WebDB: whereIn subquery result exceeds maximum limit of ${MAX_IN_LIST_SIZE} elements`,
+            );
+          }
+          cached = { values: nonNullVals, hasNull };
+          if (memoKey !== null && filterMemo) {
+            filterMemo.set(memoKey, cached);
+          }
+        }
+        if (filter.notIn && cached!.hasNull) {
           return false;
         }
-        values = rawVals.filter((v) => v !== null && v !== undefined);
+        values = cached!.values;
       }
       if (!filter.colName && !filter.expr) {
         return filter.notIn ? values.length === 0 : values.length > 0;
@@ -2426,7 +3127,7 @@ export class QueryBuilder {
       if (filter.notIn && values.some((v) => v === null || v === undefined)) {
         return false;
       }
-      const matched = values.includes(leftVal);
+      const matched = values.some((v) => valuesEqualSql(leftVal, v));
       return filter.notIn ? !matched : matched;
     }
     if (filter.type === 'cmp') {
@@ -2441,9 +3142,23 @@ export class QueryBuilder {
           : isQueryBuilder(filter.value)
             ? filter.value
             : undefined;
-      const rightVal = sub
-        ? await this.evalScalarSubquery(sub, row)
-        : filter.value;
+      let rightVal: any;
+      if (sub) {
+        const activeOuter = outerTables ?? this.getQueryTables(this);
+        let filterMemo = memo?.get(filter);
+        if (memo && !filterMemo) {
+          filterMemo = new Map<string, any>();
+          memo.set(filter, filterMemo);
+        }
+        rightVal = await this.evalScalarSubquery(
+          sub,
+          row,
+          activeOuter,
+          filterMemo,
+        );
+      } else {
+        rightVal = filter.value;
+      }
       return this.evalComparisonValues(leftVal, filter.op, rightVal);
     }
     return true;
@@ -2456,6 +3171,8 @@ export class QueryBuilder {
   ): Promise<DbRow[]> {
     if (filters.length === 0 || rows.length === 0) return rows;
     const resolved = await this.resolveUncorrelatedFilters(filters);
+    const outerTables = this.getQueryTables(this);
+    const memo = new Map<QueryFilter, Map<string, any>>();
     let currentRows = rows;
     for (const f of resolved) {
       if (currentRows.length === 0) break;
@@ -2477,7 +3194,7 @@ export class QueryBuilder {
       } else {
         const out: DbRow[] = [];
         for (const row of currentRows) {
-          if (await this.evalFilterOnRow(row, f)) {
+          if (await this.evalFilterOnRow(row, f, outerTables, memo)) {
             out.push(row);
           }
         }
@@ -2487,140 +3204,27 @@ export class QueryBuilder {
     return currentRows;
   }
 
-  private performInMemoryAggregation(rows: DbRow[]): DbRow[] {
-    const G = Math.max(this.groupKeys.length, this.groupCols.length);
-    const buckets = new Map<string, { keyRow: DbRow; rows: DbRow[] }>();
-
-    if (G === 0) {
-      buckets.set('__global__', { keyRow: {}, rows });
-    } else {
-      for (const row of rows) {
-        const keyParts: any[] = [];
-        const keyRow: DbRow = {};
-        for (let i = 0; i < G; i++) {
-          const gk = this.groupKeys[i];
-          const gc = this.groupCols[i];
-          const val = this.evalFilterTargetValue(
-            row,
-            gk?.colName ?? gc,
-            gk?.expr,
-          );
-          keyParts.push(val);
-          const colKey =
-            gk?.colName ?? (gk?.expr ? deriveDefaultAlias(gk.expr) : gc);
-          if (colKey) {
-            keyRow[colKey] = val;
-            if (colKey.includes('.')) {
-              keyRow[colKey.slice(colKey.lastIndexOf('.') + 1)] = val;
-            }
-          }
-          if (gc) {
-            keyRow[gc] = val;
-          }
-        }
-        const mapKey = JSON.stringify(keyParts);
-        let b = buckets.get(mapKey);
-        if (!b) {
-          b = { keyRow, rows: [] };
-          buckets.set(mapKey, b);
-        }
-        b.rows.push(row);
-      }
-    }
-
-    let udfs: any;
+  private getUdfDefGetter(): ((name: string) => any) | undefined {
     if (typeof (this.db as any).getUdf === 'function') {
-      udfs = (name: string) => (this.db as any).getUdf(name)?.def?.call;
+      return (name: string) => (this.db as any).getUdf(name)?.def;
     }
-
-    const computeAggOnRows = (
-      groupRows: DbRow[],
-      func: string,
-      colName?: string,
-      argExpr?: ExprNode,
-    ): any => {
-      const fn = func.toLowerCase();
-      if (fn === 'count') {
-        if (!colName && (!argExpr || (argExpr.type === 'col' && argExpr.name === '*'))) {
-          return groupRows.length;
-        }
-        let cnt = 0;
-        for (const r of groupRows) {
-          const v = argExpr
-            ? evalExprNode(argExpr, r, udfs)
-            : this.getRowValue(r, colName!);
-          if (v !== null && v !== undefined) cnt++;
-        }
-        return cnt;
-      }
-      const vals: any[] = [];
-      for (const r of groupRows) {
-        const v = argExpr
-          ? evalExprNode(argExpr, r, udfs)
-          : colName
-            ? this.getRowValue(r, colName)
-            : null;
-        if (v !== null && v !== undefined) {
-          vals.push(v);
-        }
-      }
-      if (vals.length === 0) return null;
-      if (fn === 'sum') {
-        return vals.reduce((acc, v) => acc + Number(v), 0);
-      }
-      if (fn === 'avg') {
-        return vals.reduce((acc, v) => acc + Number(v), 0) / vals.length;
-      }
-      if (fn === 'min') {
-        return vals.reduce((m, v) => (v < m ? v : m), vals[0]);
-      }
-      if (fn === 'max') {
-        return vals.reduce((m, v) => (v > m ? v : m), vals[0]);
-      }
-      return null;
-    };
-
-    const resultRows: DbRow[] = [];
-    for (const { keyRow, rows: groupRows } of buckets.values()) {
-      const outRow: DbRow = { ...keyRow };
-      for (const agg of this.aggExprs) {
-        const val = computeAggOnRows(groupRows, agg.func, agg.colName, agg.expr);
-        const aggName =
-          agg.alias ?? (agg.colName ? `${agg.func}_${agg.colName}` : agg.func);
-        outRow[aggName] = val;
-        outRow[`${agg.func}(${agg.colName ?? '*'})`] = val;
-        if (!agg.colName) {
-          outRow[agg.func] = val;
-        }
-      }
-      for (const f of this.selectFields) {
-        if (f.expr && f.expr.type === 'fn' && isAggregateFunction(f.expr.name)) {
-          const arg0 = f.expr.args[0];
-          const val = computeAggOnRows(
-            groupRows,
-            f.expr.name,
-            arg0 && arg0.type === 'col' && arg0.name !== '*' ? arg0.name : undefined,
-            arg0,
-          );
-          outRow[f.alias] = val;
-          outRow[deriveDefaultAlias(f.expr)] = val;
-        }
-      }
-      resultRows.push(outRow);
-    }
-
-    return resultRows;
+    return undefined;
   }
 
   private async attachSelectSubqueries(rows: DbRow[]): Promise<void> {
     const subFields = this.selectFields.filter((f) => f.subquery);
     if (subFields.length === 0 || rows.length === 0) return;
 
-    const uncorrelatedCache = new Map< NormalizedSelectField, any>();
+    const outerTables = this.getQueryTables(this);
+    const uncorrelatedCache = new Map<NormalizedSelectField, any>();
+    const correlatedMemos = new Map<NormalizedSelectField, Map<string, any>>();
+
     for (const f of subFields) {
-      if (f.subquery && !this.isSubqueryCorrelated(f.subquery)) {
-        const val = await this.evalScalarSubquery(f.subquery);
+      if (f.subquery && !this.isSubqueryCorrelated(f.subquery, outerTables)) {
+        const val = await this.evalScalarSubquery(f.subquery, undefined, outerTables);
         uncorrelatedCache.set(f, val);
+      } else if (f.subquery) {
+        correlatedMemos.set(f, new Map<string, any>());
       }
     }
 
@@ -2629,275 +3233,67 @@ export class QueryBuilder {
         if (uncorrelatedCache.has(f)) {
           row[f.alias] = uncorrelatedCache.get(f);
         } else if (f.subquery) {
-          row[f.alias] = await this.evalScalarSubquery(f.subquery, row);
+          row[f.alias] = await this.evalScalarSubquery(
+            f.subquery,
+            row,
+            outerTables,
+            correlatedMemos.get(f),
+          );
         }
       }
     }
-  }
-
-  private async executeMaterializedDerivedTable(): Promise<DbRow[]> {
-    let rows = await this.sourceSubquery!.clone(this.db).toArray();
-
-    // Handle outer joins if any
-    for (const join of this.joins) {
-      const rightRows = await new QueryBuilder(this.db, join.table).toArray();
-      const joined: DbRow[] = [];
-      for (const lRow of rows) {
-        let matchedAny = false;
-        const lVal = this.getRowValue(lRow, join.leftCol);
-        for (const rRow of rightRows) {
-          const rVal = this.getRowValue(rRow, join.rightCol);
-          if (this.evalComparisonValues(lVal, join.op, rVal)) {
-            matchedAny = true;
-            const merged: DbRow = { ...lRow };
-            for (const [k, v] of Object.entries(rRow)) {
-              setRowProp(merged, `${join.table}.${k}`, v);
-              if (!Object.hasOwn(merged, k)) {
-                setRowProp(merged, k, v);
-              }
-            }
-            joined.push(merged);
-          }
-        }
-        if (!matchedAny && join.type === 'left') {
-          joined.push({ ...lRow });
-        }
-      }
-      rows = joined;
-    }
-
-    const exprCache = new WeakMap<DbRow, Map<string, any>>();
-
-    // Apply WHERE filters
-    rows = await this.evalFiltersOnRows(rows, this.filters, exprCache);
-
-    // Apply GROUP BY / Aggregates / HAVING
-    const hasAggsOrGrouping =
-      this.aggExprs.length > 0 ||
-      this.groupKeys.length > 0 ||
-      this.groupCols.length > 0;
-    if (hasAggsOrGrouping) {
-      rows = this.performInMemoryAggregation(rows);
-      if (this.havingFilters.length > 0) {
-        rows = await this.evalFiltersOnRows(rows, this.havingFilters, exprCache);
-      }
-    }
-
-    // Evaluate SELECT scalar subqueries before sorting if ORDER BY references them
-    const hasSelectSubqueries = this.selectFields.some((f) => f.subquery);
-    const orderByReferencesSelectSubquery =
-      hasSelectSubqueries &&
-      this.orderKeys.some((k) =>
-        this.selectFields.some(
-          (f) => f.subquery && (f.alias === k.colName || f.alias === (k.expr ? deriveDefaultAlias(k.expr) : undefined)),
-        ),
-      );
-
-    if (orderByReferencesSelectSubquery) {
-      await this.attachSelectSubqueries(rows);
-    }
-
-    if (this.selectFields.length > 0 && rows.length > 0) {
-      let udfs: any;
-      if (typeof (this.db as any).getUdf === 'function') {
-        udfs = (name: string) => (this.db as any).getUdf(name)?.def;
-      }
-      for (const f of this.selectFields) {
-        if (f.expr && !f.subquery) {
-          const batchVals = evalExprNodeBatch(f.expr, rows, udfs, 128, exprCache);
-          for (let i = 0; i < rows.length; i++) {
-            rows[i][f.alias] = batchVals[i];
-          }
-        }
-      }
-    }
-
-    // Apply ORDER BY
-    if (this.orderKeys.length > 0) {
-      rows = this.sortAggregatedRows(rows);
-    }
-
-    // Apply OFFSET and LIMIT
-    if (this.offsetCount !== null && this.offsetCount > 0) {
-      rows = rows.slice(this.offsetCount);
-    }
-    if (this.limitCount !== null && this.limitCount >= 0) {
-      rows = rows.slice(0, this.limitCount);
-    }
-
-    if (hasSelectSubqueries && !orderByReferencesSelectSubquery) {
-      await this.attachSelectSubqueries(rows);
-    }
-
-    if (this.selectFields.length > 0) {
-      rows = this.projectRows(rows, exprCache);
-    }
-
-    return rows;
-  }
-
-  /**
-   * Post-processes raw VDBE result rows into projected output records in vector batches
-   * according to select fields, expressions, aliases, and registered UDFs.
-   */
-  private projectRows(
-    rows: DbRow[],
-    exprCache?: WeakMap<DbRow, Map<string, any>>,
-  ): DbRow[] {
-    if (rows.length === 0) return rows;
-
-    const explicitAggs = this.aggExprs.filter((a) => !a.fromHaving);
-    const firstKeys = Object.keys(rows[0]);
-    if (
-      this.selectFields.length > 0 &&
-      explicitAggs.length === 0 &&
-      firstKeys.length === this.selectFields.length &&
-      this.selectFields.every((f) => Object.hasOwn(rows[0], f.alias))
-    ) {
-      return rows;
-    }
-
-    const n = rows.length;
-    let udfs: any;
-    if (typeof (this.db as any).getUdf === 'function') {
-      udfs = (name: string) => (this.db as any).getUdf(name)?.def;
-    }
-
-    // Pre-resolve mappings for all select fields
-    const mappings: Array<{
-      targetAlias: string;
-      sourceKey?: string;
-      expr?: any;
-    }> = [];
-
-    const sampleRow = rows[0];
-    for (const field of this.selectFields) {
-      const targetAlias = field.alias;
-      const defaultAlias = field.expr ? deriveDefaultAlias(field.expr) : undefined;
-      const sourceCol = field.sourceCol;
-
-      if (Object.hasOwn(sampleRow, targetAlias) && sampleRow[targetAlias] !== undefined) {
-        mappings.push({ targetAlias, sourceKey: targetAlias });
-      } else if (
-        defaultAlias !== undefined &&
-        Object.hasOwn(sampleRow, defaultAlias) &&
-        sampleRow[defaultAlias] !== undefined
-      ) {
-        mappings.push({ targetAlias, sourceKey: defaultAlias });
-      } else if (
-        sourceCol !== undefined &&
-        Object.hasOwn(sampleRow, sourceCol) &&
-        sampleRow[sourceCol] !== undefined
-      ) {
-        mappings.push({ targetAlias, sourceKey: sourceCol });
-      } else if (field.expr) {
-        mappings.push({ targetAlias, expr: field.expr });
-      } else {
-        mappings.push({ targetAlias });
-      }
-    }
-
-    // Evaluate any missing batch expressions upfront across all rows
-    const evalResults: Record<string, any[]> = Object.create(null);
-    for (const m of mappings) {
-      if (m.expr) {
-        evalResults[m.targetAlias] = evalExprNodeBatch(m.expr, rows, udfs, 128, exprCache);
-      }
-    }
-
-    const aggNames: string[] = [];
-    for (const agg of explicitAggs) {
-      const name = agg.alias ?? (agg.colName ? `${agg.func}_${agg.colName}` : agg.func);
-      if (Object.hasOwn(sampleRow, name) && sampleRow[name] !== undefined) {
-        aggNames.push(name);
-      }
-    }
-
-    const numMappings = mappings.length;
-    const numAggs = aggNames.length;
-    const projectedRows: DbRow[] = new Array(n);
-
-    for (let i = 0; i < n; i++) {
-      const r = rows[i];
-      const obj: DbRow = {};
-      for (let j = 0; j < numMappings; j++) {
-        const m = mappings[j];
-        if (m.sourceKey) {
-          setRowProp(obj, m.targetAlias, Object.hasOwn(r, m.sourceKey) ? r[m.sourceKey] : null);
-        } else if (m.expr) {
-          setRowProp(obj, m.targetAlias, evalResults[m.targetAlias][i]);
-        } else {
-          setRowProp(obj, m.targetAlias, null);
-        }
-      }
-      for (let k = 0; k < numAggs; k++) {
-        const aName = aggNames[k];
-        if (!Object.hasOwn(obj, aName)) {
-          setRowProp(obj, aName, Object.hasOwn(r, aName) ? r[aName] : null);
-        }
-      }
-      projectedRows[i] = obj;
-    }
-
-    return projectedRows;
   }
 
   async explain(): Promise<ExplainOutput> {
     this.assertSubqueryDepth();
 
-    if (this.sourceSubquery) {
+    const hasHybridJoin = this.joins.some((j) => j.subquery !== undefined);
+    if (this.sourceSubquery && !hasHybridJoin) {
       const flattened = this.tryFlatten();
       if (flattened) {
         return flattened.explain();
       }
-      const innerExplain = await this.sourceSubquery.clone(this.db).explain();
-      const resolvedFilters = await this.resolveUncorrelatedFilters(this.filters);
-      return {
-        plan: {
-          ...innerExplain.plan,
-          filters: [...innerExplain.plan.filters, ...resolvedFilters],
-          orderBy:
-            this.orderKeys.length > 0
-              ? this.orderKeys
-              : innerExplain.plan.orderBy,
-          groupBy:
-            this.groupKeys.length > 0
-              ? this.groupKeys
-              : this.groupCols.length > 0
-                ? this.groupCols
-                : innerExplain.plan.groupBy,
-          aggregates:
-            this.aggExprs.length > 0
-              ? this.aggExprs
-              : innerExplain.plan.aggregates,
-          having:
-            this.havingFilters.length > 0
-              ? this.havingFilters
-              : innerExplain.plan.having,
-          select:
-            this.selectFields.length > 0
-              ? this.selectFields
-              : innerExplain.plan.select,
-          limit:
-            this.limitCount !== null ? this.limitCount : innerExplain.plan.limit,
-          offset:
-            this.offsetCount !== null
-              ? this.offsetCount
-              : innerExplain.plan.offset,
-        },
-        bytecodeSize: innerExplain.bytecodeSize,
-        instructions: innerExplain.instructions,
-        assembly: innerExplain.assembly,
-      };
+    }
+    if (this.sourceSubquery || hasHybridJoin) {
+      const outerTables = this.getQueryTables(this);
+      const resolvedFilters = await this.resolveUncorrelatedFilters(
+        this.filters.filter(
+          (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+        ),
+      );
+      const resolvedHaving = await this.resolveUncorrelatedFilters(
+        this.havingFilters.filter(
+          (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+        ),
+      );
+      return explainHybridPlan(this.db, {
+        tableName: this.tableName,
+        sourceSubquery: this.sourceSubquery,
+        joins: this.joins,
+        filters: resolvedFilters,
+        selectFields: this.selectFields,
+        groupKeys: this.groupKeys,
+        groupCols: this.groupCols,
+        aggExprs: this.aggExprs,
+        havingFilters: resolvedHaving,
+        orderKeys: this.orderKeys,
+        limitCount: this.limitCount,
+        offsetCount: this.offsetCount,
+        planner: this.planner,
+      });
     }
 
+    const outerTables = this.getQueryTables(this);
     const resolvedFilters = await this.resolveUncorrelatedFilters(
-      this.filters.filter((f) => !this.filterContainsCorrelatedSubquery(f)),
+      this.filters.filter(
+        (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+      ),
     );
     const resolvedHaving = await this.resolveUncorrelatedFilters(
-      this.havingFilters.filter((f) => !this.filterContainsCorrelatedSubquery(f)),
+      this.havingFilters.filter(
+        (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+      ),
     );
-
     const nonSubSelectFields = this.selectFields.filter((f) => !f.subquery);
     const selectExprs: ParsedSelectExpr[] = nonSubSelectFields.map((f) => ({
       expr: f.expr ?? { type: 'col', name: f.sourceCol ?? f.alias },
@@ -2923,109 +3319,6 @@ export class QueryBuilder {
     });
   }
 
-  private getOrderKeyValue(row: DbRow, k: SortKey): any {
-    const rawKey =
-      k.colName ?? (k.expr ? deriveDefaultAlias(k.expr) : undefined);
-    if (!rawKey) return undefined;
-
-    if (Object.hasOwn(row, rawKey) && row[rawKey] !== undefined) return row[rawKey];
-
-    const shortCol = rawKey.includes('.')
-      ? rawKey.slice(rawKey.lastIndexOf('.') + 1)
-      : rawKey;
-    if (Object.hasOwn(row, shortCol) && row[shortCol] !== undefined) return row[shortCol];
-
-    const rawLower = rawKey.toLowerCase();
-    const shortLower = shortCol.toLowerCase();
-    for (const key of Object.keys(row)) {
-      const kLower = key.toLowerCase();
-      if ((kLower === rawLower || kLower === shortLower) && row[key] !== undefined) {
-        return row[key];
-      }
-    }
-
-    if (this.selectFields.length > 0) {
-      for (const f of this.selectFields) {
-        const fAliasLower = f.alias.toLowerCase();
-        const fSrcLower = f.sourceCol?.toLowerCase();
-        const fSrcShort =
-          fSrcLower && fSrcLower.includes('.')
-            ? fSrcLower.slice(fSrcLower.lastIndexOf('.') + 1)
-            : fSrcLower;
-        if (
-          fSrcLower === rawLower ||
-          fSrcLower === shortLower ||
-          fSrcShort === shortLower ||
-          fAliasLower === rawLower ||
-          fAliasLower === shortLower
-        ) {
-          if (row[f.alias] !== undefined) return row[f.alias];
-        }
-      }
-    }
-
-    if (row[`__sort_${rawKey}`] !== undefined) return row[`__sort_${rawKey}`];
-    if (row[`__sort_${shortCol}`] !== undefined) return row[`__sort_${shortCol}`];
-
-    if (k.expr) {
-      let udfs: any;
-      if (typeof (this.db as any).getUdf === 'function') {
-        udfs = (name: string) => (this.db as any).getUdf(name)?.def?.call;
-      }
-      return evalExprNode(k.expr, row, udfs);
-    }
-
-    return undefined;
-  }
-
-  private sortAggregatedRows(rows: DbRow[]): DbRow[] {
-    return [...rows].sort((a, b) => {
-      for (const k of this.orderKeys) {
-        const valA = this.getOrderKeyValue(a, k);
-        const valB = this.getOrderKeyValue(b, k);
-        const aNull = valA === null || valA === undefined;
-        const bNull = valB === null || valB === undefined;
-        if (aNull && bNull) continue;
-        const nullsFirst =
-          k.nullOrder === 'nulls_first'
-            ? true
-            : k.nullOrder === 'nulls_last'
-              ? false
-              : k.direction !== 'desc';
-        if (aNull) return nullsFirst ? -1 : 1;
-        if (bNull) return nullsFirst ? 1 : -1;
-        if (valA === valB) continue;
-        const dir = k.direction === 'desc' ? -1 : 1;
-        if (
-          (typeof valA === 'bigint' || typeof valA === 'number') &&
-          (typeof valB === 'bigint' || typeof valB === 'number')
-        ) {
-          if (valA < valB) return -1 * dir;
-          if (valA > valB) return 1 * dir;
-          continue;
-        }
-        if (typeof valA === 'boolean' && typeof valB === 'boolean') {
-          return (Number(valA) - Number(valB)) * dir;
-        }
-        if (valA instanceof Uint8Array && valB instanceof Uint8Array) {
-          const minLen = Math.min(valA.byteLength, valB.byteLength);
-          for (let i = 0; i < minLen; i++) {
-            if (valA[i] !== valB[i]) {
-              return (valA[i] - valB[i]) * dir;
-            }
-          }
-          if (valA.byteLength !== valB.byteLength) {
-            return (valA.byteLength - valB.byteLength) * dir;
-          }
-          continue;
-        }
-        const cmp = String(valA).localeCompare(String(valB));
-        if (cmp !== 0) return cmp * dir;
-      }
-      return 0;
-    });
-  }
-
   toArray(): Promise<DbRow[]> {
     this.assertSubqueryDepth();
     const callerTracker = getActiveLiveQueryTracker();
@@ -3035,31 +3328,38 @@ export class QueryBuilder {
   }
 
   private async _toArrayInternal(): Promise<DbRow[]> {
-    // 1. Derived table (`db.from(subquery)`)
-    if (this.sourceSubquery) {
+    const hasHybridJoin = this.joins.some((j) => j.subquery !== undefined);
+
+    // 1. Derived table (`db.from(subquery)`) or hybrid JOIN with subquery
+    if (this.sourceSubquery && !hasHybridJoin) {
       const flattened = this.tryFlatten();
       if (flattened) {
         return flattened._toArrayInternal();
       }
-      return this.executeMaterializedDerivedTable();
     }
 
+    const outerTables = this.getQueryTables(this);
     const hasCorrelatedWhere = this.filters.some((f) =>
-      this.filterContainsCorrelatedSubquery(f),
+      this.filterContainsCorrelatedSubquery(f, outerTables),
     );
     const hasCorrelatedHaving = this.havingFilters.some((f) =>
-      this.filterContainsCorrelatedSubquery(f),
+      this.filterContainsCorrelatedSubquery(f, outerTables),
     );
     const hasSelectSubqueries = this.selectFields.some((f) => f.subquery);
     const hasCorrelatedSelectSubqueries = this.selectFields.some(
-      (f) => f.subquery && this.isSubqueryCorrelated(f.subquery),
+      (f) => f.subquery && this.isSubqueryCorrelated(f.subquery, outerTables),
     );
+    const orderByReferencesSelectSubquery =
+      hasSelectSubqueries &&
+      doesOrderByReferenceSelectSubquery(this.orderKeys, this.selectFields);
 
     const uncorrelatedWhereFilters = await this.resolveUncorrelatedFilters(
-      this.filters.filter((f) => !this.filterContainsCorrelatedSubquery(f)),
+      this.filters.filter(
+        (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+      ),
     );
     const correlatedWhereFilters = this.filters.filter((f) =>
-      this.filterContainsCorrelatedSubquery(f),
+      this.filterContainsCorrelatedSubquery(f, outerTables),
     );
 
     const hasJoins = this.joins.length > 0;
@@ -3069,9 +3369,32 @@ export class QueryBuilder {
       this.groupKeys.length > 0 ||
       this.groupCols.length > 0;
 
-    // 2. If there are correlated WHERE predicates, execute base scan with uncorrelated
-    // predicates first, evaluate correlated predicates per row, then aggregate/sort/limit.
+    if (this.sourceSubquery || hasHybridJoin) {
+      return executeHybridPlan(this.db, {
+        tableName: this.tableName,
+        sourceSubquery: this.sourceSubquery,
+        joins: this.joins,
+        uncorrelatedFilters: uncorrelatedWhereFilters,
+        correlatedFilters: correlatedWhereFilters,
+        selectFields: this.selectFields,
+        groupKeys: this.groupKeys,
+        groupCols: this.groupCols,
+        aggExprs: this.aggExprs,
+        havingFilters: this.havingFilters,
+        orderKeys: this.orderKeys,
+        limitCount: this.limitCount,
+        offsetCount: this.offsetCount,
+        planner: this.planner,
+        hasSelectSubqueries,
+        attachSelectSubqueries: (r) => this.attachSelectSubqueries(r),
+        evalFiltersOnRows: (r, f, c) => this.evalFiltersOnRows(r, f, c),
+        getUdf: this.getUdfDefGetter(),
+      });
+    }
+
+    // 2. Correlated WHERE: execute base scan via VDBE, filter in JS, then run unified pipeline
     if (hasCorrelatedWhere) {
+      const exprCache = new WeakMap<DbRow, Map<string, any>>();
       let rows = await this.db.executeQuery(
         this.tableName,
         uncorrelatedWhereFilters,
@@ -3085,53 +3408,39 @@ export class QueryBuilder {
         },
       );
 
-      rows = await this.evalFiltersOnRows(rows, correlatedWhereFilters);
+      rows = await this.evalFiltersOnRows(
+        rows,
+        correlatedWhereFilters,
+        exprCache,
+      );
 
-      if (hasAggsOrGrouping) {
-        rows = this.performInMemoryAggregation(rows);
-        if (this.havingFilters.length > 0) {
-          rows = await this.evalFiltersOnRows(rows, this.havingFilters);
-        }
-      }
-
-      if (hasSelectSubqueries) {
-        await this.attachSelectSubqueries(rows);
-      }
-
-      if (this.selectFields.length > 0 && rows.length > 0) {
-        let udfs: any;
-        if (typeof (this.db as any).getUdf === 'function') {
-          udfs = (name: string) => (this.db as any).getUdf(name)?.def;
-        }
-        for (const f of this.selectFields) {
-          if (f.expr && !f.subquery) {
-            const batchVals = evalExprNodeBatch(f.expr, rows, udfs);
-            for (let i = 0; i < rows.length; i++) {
-              rows[i][f.alias] = batchVals[i];
-            }
-          }
-        }
-      }
-
-      if (hasOrderBy) {
-        rows = this.sortAggregatedRows(rows);
-      }
-
-      if (this.offsetCount !== null && this.offsetCount > 0) {
-        rows = rows.slice(this.offsetCount);
-      }
-      if (this.limitCount !== null && this.limitCount >= 0) {
-        rows = rows.slice(0, this.limitCount);
-      }
-
-      if (this.selectFields.length > 0) {
-        rows = this.projectRows(rows);
-      }
-      return rows;
+      return runJsPostPipeline({
+        rows,
+        selectFields: this.selectFields,
+        groupKeys: this.groupKeys,
+        groupCols: this.groupCols,
+        aggExprs: this.aggExprs,
+        havingFilters: this.havingFilters,
+        orderKeys: this.orderKeys,
+        limitCount: this.limitCount,
+        offsetCount: this.offsetCount,
+        needsAggregation: hasAggsOrGrouping,
+        needsHaving: this.havingFilters.length > 0,
+        needsSort: hasOrderBy,
+        needsSlice: true,
+        hasSelectSubqueries,
+        attachSelectSubqueries: (r) => this.attachSelectSubqueries(r),
+        evalFiltersOnRows: (r, f, c) => this.evalFiltersOnRows(r, f, c),
+        getUdf: this.getUdfDefGetter(),
+        exprCache,
+      });
     }
 
+    // 3. Standard VDBE execution + unified JS post-processing tail
     const resolvedHavingFilters = await this.resolveUncorrelatedFilters(
-      this.havingFilters.filter((f) => !this.filterContainsCorrelatedSubquery(f)),
+      this.havingFilters.filter(
+        (f) => !this.filterContainsCorrelatedSubquery(f, outerTables),
+      ),
     );
 
     const nonSubSelectFields = this.selectFields.filter((f) => !f.subquery);
@@ -3146,13 +3455,19 @@ export class QueryBuilder {
 
     const hasBatchedUdfsInWhere =
       !hasAggsOrGrouping &&
-      uncorrelatedWhereFilters.some((f) => f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db));
+      uncorrelatedWhereFilters.some(
+        (f) => f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db),
+      );
 
     const batchedWhereFilters = hasBatchedUdfsInWhere
-      ? uncorrelatedWhereFilters.filter((f) => f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db))
+      ? uncorrelatedWhereFilters.filter(
+          (f) => f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db),
+        )
       : [];
     const vdbeWhereFilters = hasBatchedUdfsInWhere
-      ? uncorrelatedWhereFilters.filter((f) => !(f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db)))
+      ? uncorrelatedWhereFilters.filter(
+          (f) => !(f.type === 'expr' && f.expr && exprHasBatchedUdf(f.expr, this.db)),
+        )
       : uncorrelatedWhereFilters;
 
     const orderByReferencesBatchedUdf =
@@ -3178,9 +3493,13 @@ export class QueryBuilder {
       });
 
     let vdbeSelectExprs: ParsedSelectExpr[] = selectExprs;
-    let vdbeSelectFields: typeof nonSubSelectFields | undefined = nonSubSelectFields;
+    let vdbeSelectFields: typeof nonSubSelectFields | undefined =
+      nonSubSelectFields;
 
-    if (nonSubSelectFields.length > 0 && (hasBatchedUdfsInSelect || hasBatchedUdfsInWhere)) {
+    if (
+      nonSubSelectFields.length > 0 &&
+      (hasBatchedUdfsInSelect || hasBatchedUdfsInWhere)
+    ) {
       const vdbeExprMap = new Map<string, ParsedSelectExpr>();
       const neededCols = new Set<string>();
       const batchedAliases = new Set<string>();
@@ -3227,7 +3546,12 @@ export class QueryBuilder {
       vdbeSelectFields = undefined;
     }
 
-    if (hasJoins && hasOrderBy && !hasAggsOrGrouping && vdbeSelectExprs.length > 0) {
+    if (
+      hasJoins &&
+      hasOrderBy &&
+      !hasAggsOrGrouping &&
+      vdbeSelectExprs.length > 0
+    ) {
       for (const k of this.orderKeys) {
         const col = k.colName;
         if (col) {
@@ -3241,7 +3565,14 @@ export class QueryBuilder {
               f.sourceCol === col ||
               f.sourceCol === short,
           );
-          if (!found && !vdbeSelectExprs.some((s) => s.alias === `__sort_${col}`)) {
+          if (
+            !found &&
+            !vdbeSelectExprs.some((s) => s.alias === `__sort_${col}`) &&
+            !(
+              orderByReferencesSelectSubquery &&
+              this.selectFields.some((f) => f.subquery && f.alias === col)
+            )
+          ) {
             vdbeSelectExprs.push({
               expr: { type: 'col', name: col },
               alias: `__sort_${col}`,
@@ -3251,10 +3582,34 @@ export class QueryBuilder {
       }
     }
 
-    // If correlated SELECT subqueries need outer row columns that weren't explicitly
-    // selected, fetch full rows from VDBE when not aggregating, then project in projectRows.
+    // If correlated SELECT subqueries or ORDER BY on subquery alias need outer row
+    // columns that weren't explicitly selected, fetch full rows from VDBE when not aggregating.
     const passSelectToVdbe =
-      !hasCorrelatedSelectSubqueries || hasAggsOrGrouping;
+      (!hasCorrelatedSelectSubqueries && !orderByReferencesSelectSubquery) ||
+      hasAggsOrGrouping;
+
+    const orderByReferencesNonBaseSelectAlias =
+      !passSelectToVdbe &&
+      hasOrderBy &&
+      this.orderKeys.some((k) => {
+        const raw = k.colName ?? (k.expr ? deriveDefaultAlias(k.expr) : undefined);
+        if (!raw) return false;
+        const lower = raw.toLowerCase();
+        return this.selectFields.some(
+          (f) =>
+            f.alias.toLowerCase() === lower &&
+            (f.subquery !== undefined ||
+              (f.expr !== undefined && f.expr.type !== 'col') ||
+              (f.sourceCol !== undefined && f.sourceCol !== f.alias)),
+        );
+      });
+
+    const deferSortAndSlice =
+      orderByReferencesSelectSubquery ||
+      orderByReferencesNonBaseSelectAlias ||
+      orderByReferencesBatchedUdf ||
+      hasCorrelatedHaving ||
+      (batchedWhereFilters.length > 0 && hasOrderBy);
 
     const exprCache = new WeakMap<DbRow, Map<string, any>>();
 
@@ -3263,23 +3618,26 @@ export class QueryBuilder {
       vdbeWhereFilters,
       {
         limit:
-          (hasOrderBy && hasAggsOrGrouping) ||
-          hasCorrelatedHaving ||
-          (batchedWhereFilters.length > 0 && hasOrderBy) ||
-          orderByReferencesBatchedUdf
+          (hasOrderBy && hasAggsOrGrouping) || deferSortAndSlice
             ? null
             : this.limitCount,
         offset:
-          (hasOrderBy && hasAggsOrGrouping) ||
-          hasCorrelatedHaving ||
-          (batchedWhereFilters.length > 0 && hasOrderBy) ||
-          orderByReferencesBatchedUdf
+          (hasOrderBy && hasAggsOrGrouping) || deferSortAndSlice
             ? null
             : this.offsetCount,
-        sortCol: hasJoins || orderByReferencesBatchedUdf ? null : this.sortCol,
+        sortCol:
+          hasJoins ||
+          orderByReferencesBatchedUdf ||
+          orderByReferencesSelectSubquery ||
+          orderByReferencesNonBaseSelectAlias
+            ? null
+            : this.sortCol,
         sortDir: this.sortDir,
         orderBy:
-          (hasJoins && hasAggsOrGrouping) || orderByReferencesBatchedUdf
+          (hasJoins && hasAggsOrGrouping) ||
+          orderByReferencesBatchedUdf ||
+          orderByReferencesSelectSubquery ||
+          orderByReferencesNonBaseSelectAlias
             ? undefined
             : hasOrderBy
               ? this.orderKeys
@@ -3299,7 +3657,9 @@ export class QueryBuilder {
             ? vdbeSelectFields
             : undefined,
         selectExprs:
-          passSelectToVdbe && vdbeSelectExprs.length > 0 ? vdbeSelectExprs : undefined,
+          passSelectToVdbe && vdbeSelectExprs.length > 0
+            ? vdbeSelectExprs
+            : undefined,
         planner: this.planner,
         batchedWhereFilters:
           batchedWhereFilters.length > 0 ? batchedWhereFilters : undefined,
@@ -3308,84 +3668,55 @@ export class QueryBuilder {
     );
 
     let rows = rawRows;
-    if (batchedWhereFilters.length > 0) {
-      if (!(rawRows as any).batchedWhereFiltered) {
-        rows = await this.evalFiltersOnRows(rows, batchedWhereFilters, exprCache);
-      }
-      if (this.offsetCount !== null && this.offsetCount > 0 && !hasOrderBy) {
-        rows = rows.slice(this.offsetCount);
-      }
-      if (this.limitCount !== null && this.limitCount >= 0 && !hasOrderBy) {
-        rows = rows.slice(0, this.limitCount);
-      }
-    }
-    if (hasCorrelatedHaving) {
-      const corrHaving = this.havingFilters.filter((f) =>
-        this.filterContainsCorrelatedSubquery(f),
-      );
-      rows = await this.evalFiltersOnRows(rows, corrHaving, exprCache);
+    const batchedAlreadySliced =
+      batchedWhereFilters.length > 0 && !hasOrderBy && !hasCorrelatedHaving;
+    if (batchedWhereFilters.length > 0 && !(rawRows as any).batchedWhereFiltered) {
+      rows = await this.evalFiltersOnRows(rows, batchedWhereFilters, exprCache);
     }
 
-    if (rows.length > 0) {
-      let udfs: any;
-      if (typeof (this.db as any).getUdf === 'function') {
-        udfs = (name: string) => (this.db as any).getUdf(name)?.def;
-      }
-      if (hasBatchedUdfsInSelect) {
-        for (const f of nonSubSelectFields) {
-          if (f.expr && exprHasBatchedUdf(f.expr, this.db)) {
-            const batchVals = evalExprNodeBatch(f.expr, rows, udfs, 128, exprCache);
-            for (let i = 0; i < rows.length; i++) {
-              rows[i][f.alias] = batchVals[i];
-            }
-          }
-        }
-      }
-      if (orderByReferencesBatchedUdf) {
-        for (const k of this.orderKeys) {
-          if (k.expr && exprHasBatchedUdf(k.expr, this.db)) {
-            const rawKey = k.colName ?? deriveDefaultAlias(k.expr);
-            if (rawKey && rows[0][rawKey] === undefined) {
-              const batchVals = evalExprNodeBatch(k.expr, rows, udfs, 128, exprCache);
-              for (let i = 0; i < rows.length; i++) {
-                rows[i][rawKey] = batchVals[i];
-              }
-            }
-          }
-        }
-      }
-    }
+    const corrHaving = hasCorrelatedHaving
+      ? this.havingFilters.filter((f) =>
+          this.filterContainsCorrelatedSubquery(f, outerTables),
+        )
+      : [];
 
     const isOrderSatisfied = (rawRows as any).isOrderSatisfied === true;
-    if (
-      (orderByReferencesBatchedUdf || ((hasAggsOrGrouping || hasJoins) && !isOrderSatisfied)) &&
-      hasOrderBy
-    ) {
-      rows = this.sortAggregatedRows(rows);
-      if (this.offsetCount !== null && this.offsetCount > 0) {
-        rows = rows.slice(this.offsetCount);
-      }
-      if (this.limitCount !== null && this.limitCount >= 0) {
-        rows = rows.slice(0, this.limitCount);
-      }
-    } else if (hasCorrelatedHaving || (batchedWhereFilters.length > 0 && hasOrderBy)) {
-      if (this.offsetCount !== null && this.offsetCount > 0) {
-        rows = rows.slice(this.offsetCount);
-      }
-      if (this.limitCount !== null && this.limitCount >= 0) {
-        rows = rows.slice(0, this.limitCount);
-      }
-    }
+    const needsJsSort =
+      hasOrderBy &&
+      (orderByReferencesSelectSubquery ||
+        orderByReferencesNonBaseSelectAlias ||
+        orderByReferencesBatchedUdf ||
+        ((hasAggsOrGrouping || hasJoins) && !isOrderSatisfied));
+    const needsJsSlice =
+      needsJsSort ||
+      hasCorrelatedHaving ||
+      batchedAlreadySliced ||
+      (batchedWhereFilters.length > 0 && hasOrderBy);
 
-    if (hasSelectSubqueries) {
-      await this.attachSelectSubqueries(rows);
-    }
+    const alreadyProjectedByVdbe =
+      passSelectToVdbe && nonSubSelectFields.length > 0;
 
-    if (this.selectFields.length > 0) {
-      rows = this.projectRows(rows, exprCache);
-    }
-
-    return rows;
+    return runJsPostPipeline({
+      rows,
+      selectFields: this.selectFields,
+      groupKeys: this.groupKeys,
+      groupCols: this.groupCols,
+      aggExprs: this.aggExprs,
+      havingFilters: corrHaving,
+      orderKeys: this.orderKeys,
+      limitCount: this.limitCount,
+      offsetCount: this.offsetCount,
+      needsAggregation: false,
+      needsHaving: hasCorrelatedHaving,
+      needsSort: needsJsSort,
+      needsSlice: needsJsSlice,
+      hasSelectSubqueries,
+      attachSelectSubqueries: (r) => this.attachSelectSubqueries(r),
+      evalFiltersOnRows: (r, f, c) => this.evalFiltersOnRows(r, f, c),
+      getUdf: this.getUdfDefGetter(),
+      exprCache,
+      alreadyProjectedByVdbe,
+    });
   }
 
   first(): Promise<DbRow | null> {
@@ -3440,7 +3771,7 @@ export class QueryBuilder {
     const bound = execDb === this.db ? this : this.clone(execDb);
     const resolvedFilters = await bound.resolveUncorrelatedFilters(bound.filters);
     const hasCorrelated = resolvedFilters.some((f) =>
-      bound.filterContainsCorrelatedSubquery(f),
+      bound.filterContainsCorrelatedSubquery(f, bound.getQueryTables(bound)),
     );
     if (!hasCorrelated) {
       return { filters: resolvedFilters, emptyMatch: false };
@@ -3518,7 +3849,7 @@ export class QueryBuilder {
     ) => Promise<number>,
   ): Promise<number> {
     const hasCorrelated = this.filters.some((f) =>
-      this.filterContainsCorrelatedSubquery(f),
+      this.filterContainsCorrelatedSubquery(f, this.getQueryTables(this)),
     );
     const inActiveTx = (this.db as any).currentLeaseId != null;
 
@@ -3549,6 +3880,11 @@ export class QueryBuilder {
     patch: Partial<DbRow>,
     options?: DmlOptions,
   ): Promise<number> {
+    if (this.sourceSubquery) {
+      throw new Error(
+        'WebDB: UPDATE is not supported on derived table subqueries',
+      );
+    }
     if (!this.db.executeUpdate) {
       throw new Error('Database executor does not support executeUpdate');
     }
@@ -3560,6 +3896,11 @@ export class QueryBuilder {
   }
 
   async delete(options?: DmlOptions): Promise<number> {
+    if (this.sourceSubquery) {
+      throw new Error(
+        'WebDB: DELETE is not supported on derived table subqueries',
+      );
+    }
     if (!this.db.executeDelete) {
       throw new Error('Database executor does not support executeDelete');
     }

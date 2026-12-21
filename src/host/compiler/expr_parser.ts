@@ -980,9 +980,16 @@ export function evalExprNode(
       return expr.value;
     case 'col': {
       if (expr.name === '*') return null;
-      return Object.hasOwn(row, expr.name) && row[expr.name] !== undefined
-        ? row[expr.name]
-        : null;
+      if (Object.hasOwn(row, expr.name) && row[expr.name] !== undefined) {
+        return row[expr.name];
+      }
+      if (expr.name.includes('.')) {
+        const shortName = expr.name.slice(expr.name.lastIndexOf('.') + 1);
+        if (Object.hasOwn(row, shortName) && row[shortName] !== undefined) {
+          return row[shortName];
+        }
+      }
+      return null;
     }
     case 'binary': {
       const left = evalExprNode(expr.left, row, udfs);
@@ -1152,10 +1159,16 @@ export function evalExprNodeBatch(
       }
       const out = new Array(n);
       const colName = expr.name;
+      const shortName = colName.includes('.')
+        ? colName.slice(colName.lastIndexOf('.') + 1)
+        : undefined;
       const rowList = rows as DbRow[];
       for (let i = 0; i < n; i++) {
         const r = rowList[i];
-        const val = r && Object.hasOwn(r, colName) ? r[colName] : undefined;
+        let val = r && Object.hasOwn(r, colName) ? r[colName] : undefined;
+        if (val === undefined && shortName && r && Object.hasOwn(r, shortName)) {
+          val = r[shortName];
+        }
         out[i] = val !== undefined ? val : null;
       }
       return out;
@@ -1411,14 +1424,46 @@ export function evalComparisonOp(
     .trim()
     .toLowerCase()
     .replace(/\s+/g, ' ');
-  const cmpLt = (a: any, b: any): boolean =>
-    coerceNumericOrder && !(typeof a === 'string' && typeof b === 'string')
-      ? Number(a) < Number(b)
-      : a < b;
-  const cmpLe = (a: any, b: any): boolean =>
-    coerceNumericOrder && !(typeof a === 'string' && typeof b === 'string')
-      ? Number(a) <= Number(b)
-      : a <= b;
+  const compareOrdered = (a: any, b: any): number => {
+    if (a instanceof Uint8Array && b instanceof Uint8Array) {
+      const minLen = Math.min(a.byteLength, b.byteLength);
+      for (let i = 0; i < minLen; i++) {
+        if (a[i] !== b[i]) return a[i] - b[i];
+      }
+      return a.byteLength - b.byteLength;
+    }
+    if (typeof a === 'bigint' && typeof b === 'bigint') {
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (
+      (typeof a === 'bigint' && typeof b === 'number') ||
+      (typeof a === 'number' && typeof b === 'bigint')
+    ) {
+      const big = typeof a === 'bigint' ? a : (b as bigint);
+      const num = typeof a === 'number' ? a : (b as number);
+      if (Number.isNaN(num)) return NaN;
+      if (num === Infinity) return typeof a === 'bigint' ? -1 : 1;
+      if (num === -Infinity) return typeof a === 'bigint' ? 1 : -1;
+      const trunc = Math.trunc(num);
+      const frac = num - trunc;
+      const truncBig = BigInt(trunc);
+      let cmp = 0;
+      if (big < truncBig) cmp = -1;
+      else if (big > truncBig) cmp = 1;
+      else if (frac > 0) cmp = -1;
+      else if (frac < 0) cmp = 1;
+      return typeof a === 'bigint' ? cmp : -cmp;
+    }
+    if (coerceNumericOrder && !(typeof a === 'string' && typeof b === 'string')) {
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isNaN(na) || Number.isNaN(nb)) return NaN;
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+  const cmpLt = (a: any, b: any): boolean => compareOrdered(a, b) < 0;
+  const cmpLe = (a: any, b: any): boolean => compareOrdered(a, b) <= 0;
   switch (normOp) {
     case '=':
     case '==':

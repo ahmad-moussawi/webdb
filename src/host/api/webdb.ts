@@ -195,6 +195,7 @@ import {
   type IDatabaseQueryExecutor,
   type QueryExecutionOptions,
   type JoinClause,
+  type SubquerySelectSpec,
 } from "./query_builder.ts";
 import {
   liveQuery,
@@ -4384,7 +4385,7 @@ export class WebDB implements IDatabaseQueryExecutor {
           return () => this.checkpoint();
         }
         if (prop === "from") {
-          return (tableOrSubquery: string | QueryBuilder) => {
+          return (tableOrSubquery: string | QueryBuilder | SubquerySelectSpec) => {
             const qb = new QueryBuilder(txProxy, tableOrSubquery);
             if (target.planner) {
               qb.withPlanner(target.planner);
@@ -4546,7 +4547,7 @@ export class WebDB implements IDatabaseQueryExecutor {
     return map;
   }
 
-  from(tableOrSubquery: string | QueryBuilder): QueryBuilder {
+  from(tableOrSubquery: string | QueryBuilder | SubquerySelectSpec): QueryBuilder {
     const qb = new QueryBuilder(this, tableOrSubquery);
     notifyLiveQueryTableRead(this, qb.getReferencedTables());
     return qb;
