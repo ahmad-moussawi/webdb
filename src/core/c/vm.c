@@ -6,6 +6,8 @@
 #include "vm.h"
 #include "vm_helpers.h"
 #include "vm_cursor.h"
+#include "vm_sorter.h"
+#include "vm_agg.h"
 
 int32_t vm_step_raw(uint32_t ctx_off, uint32_t code_off, uint32_t code_len, uint32_t arena_base) {
   uint32_t MAX_CYCLES = 10000000;

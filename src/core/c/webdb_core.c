@@ -13,6 +13,8 @@
 #include "catalog.h"
 #include "vm_helpers.h"
 #include "vm_cursor.h"
+#include "vm_sorter.h"
+#include "vm_agg.h"
 #include "vm.h"
 
 // Include source files directly for single-unit compilation
@@ -23,6 +25,8 @@
 #include "catalog.c"
 #include "vm_helpers.c"
 #include "vm_cursor.c"
+#include "vm_sorter.c"
+#include "vm_agg.c"
 #include "vm.c"
 
 // Freestanding library symbol definitions for LLVM loop idiom lowering

@@ -1,6 +1,8 @@
 /**
  * @c_include "vm_helpers.h"
  * @c_include "vm_cursor.h"
+ * @c_include "vm_sorter.h"
+ * @c_include "vm_agg.h"
  */
 
 import { MAX_ROW_SIZE } from "../../constants.ts";
@@ -84,14 +86,6 @@ import {
   vm_in_set_contains,
   vm_emit_raw_row,
   vm_serialize_and_emit_result_row,
-  vm_sorter_open_raw,
-  vm_sorter_insert_raw,
-  vm_sorter_sort_raw,
-  vm_sorter_next_raw,
-  vm_agg_init_raw,
-  vm_agg_step_raw,
-  vm_agg_next_raw,
-  vm_agg_final_raw,
 } from "./vm.helpers.c.ts";
 import {
   vm_cursor_rewind_raw,
@@ -103,11 +97,25 @@ import {
   vm_index_seek_raw,
   vm_index_next_raw,
 } from "./vm.cursor.c.ts";
+import {
+  vm_sorter_open_raw,
+  vm_sorter_insert_raw,
+  vm_sorter_sort_raw,
+  vm_sorter_next_raw,
+} from "./vm.sorter.c.ts";
+import {
+  vm_agg_init_raw,
+  vm_agg_step_raw,
+  vm_agg_next_raw,
+  vm_agg_final_raw,
+} from "./vm.agg.c.ts";
 import { executeVmStepWithRunner } from "./vm_host.ts";
 
-// Re-export helpers, cursor ops, host runner, context functions, and types for public/core consumers
+// Re-export helpers, cursor/sorter/agg ops, host runner, context functions, and types for public/core consumers
 export * from "./vm.helpers.c.ts";
 export * from "./vm.cursor.c.ts";
+export * from "./vm.sorter.c.ts";
+export * from "./vm.agg.c.ts";
 export { executeVmStepWithRunner, createVmContext, resetVmContext };
 export type {
   VmCursor,
