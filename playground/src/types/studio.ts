@@ -35,6 +35,7 @@ export type VfsType = 'memory' | 'idb';
 export type CoreEngineMode = 'js' | 'wasm';
 export type ResultTabType = 'results' | 'structure' | 'bytecode' | 'console' | 'history' | 'pages' | 'pool';
 export type RowInspectorMode = 'fields' | 'json';
+export type MaintenanceToolTab = 'verify' | 'vacuum' | 'recover';
 
 export interface SeedingProgress {
   visible: boolean;

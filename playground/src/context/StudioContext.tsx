@@ -9,6 +9,7 @@ import type {
   CoreEngineMode,
   ResultTabType,
   RowInspectorMode,
+  MaintenanceToolTab,
   SeedingProgress,
 } from '../types/studio';
 import {
@@ -93,6 +94,10 @@ interface StudioContextValue {
   isExportDbModalOpen: boolean;
   setIsExportDbModalOpen: (open: boolean) => void;
   openExportDbModal: () => void;
+  isMaintenanceModalOpen: boolean;
+  maintenanceInitialTab: MaintenanceToolTab;
+  setIsMaintenanceModalOpen: (open: boolean) => void;
+  openMaintenanceModal: (tab?: MaintenanceToolTab) => void;
   isAboutModalOpen: boolean;
   setIsAboutModalOpen: (open: boolean) => void;
   seedingProgress: SeedingProgress;
@@ -266,6 +271,13 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [isExportDbModalOpen, setIsExportDbModalOpen] = useState<boolean>(false);
   const openExportDbModal = useCallback(() => {
     setIsExportDbModalOpen(true);
+  }, []);
+
+  const [isMaintenanceModalOpen, setIsMaintenanceModalOpen] = useState<boolean>(false);
+  const [maintenanceInitialTab, setMaintenanceInitialTab] = useState<MaintenanceToolTab>('verify');
+  const openMaintenanceModal = useCallback((tab: MaintenanceToolTab = 'verify') => {
+    setMaintenanceInitialTab(tab);
+    setIsMaintenanceModalOpen(true);
   }, []);
 
   const [isAboutModalOpen, setIsAboutModalOpen] = useState<boolean>(false);
@@ -1208,6 +1220,10 @@ export const StudioProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         isExportDbModalOpen,
         setIsExportDbModalOpen,
         openExportDbModal,
+        isMaintenanceModalOpen,
+        maintenanceInitialTab,
+        setIsMaintenanceModalOpen,
+        openMaintenanceModal,
         isAboutModalOpen,
         setIsAboutModalOpen,
         seedingProgress,

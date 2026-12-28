@@ -4,16 +4,9 @@ import { InvalidDatabaseError } from "../types/index.js";
 import { WebDB } from "../host/api/webdb.js";
 import { NodeFsStorage } from "../host/storage/node_fs.js";
 import { ReadOnlyOverlayVfs } from "../host/storage/read_only_overlay.js";
-import { WasmEngine } from "../core/wasm/entry.js";
-import { JsEngine } from "../core/js/entry.js";
-import type { WebDbCoreEngine } from "../core/js/vm_host.js";
+import { createEngine, type CoreMode } from "./engine.js";
 
-export type CoreMode = "wasm" | "js";
-export { ReadOnlyOverlayVfs };
-
-export function createEngine(core: CoreMode): WebDbCoreEngine {
-  return core === "js" ? new JsEngine() : new WasmEngine();
-}
+export { ReadOnlyOverlayVfs, createEngine, type CoreMode };
 
 /**
  * Verifies that `filePath` exists and is a regular file, returning its size (which may be 0).

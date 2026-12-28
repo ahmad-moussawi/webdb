@@ -8,6 +8,7 @@ import { RowDetailsPanel } from './components/RowDetails/RowDetailsPanel';
 import { NewDbModal } from './components/Modals/NewDbModal';
 import { ImportDbModal } from './components/Modals/ImportDbModal';
 import { ExportDbModal } from './components/Modals/ExportDbModal';
+import { MaintenanceModal } from './components/Modals/MaintenanceModal';
 import { AboutModal } from './components/Modals/AboutModal';
 import { ProgressOverlay } from './components/Modals/ProgressOverlay';
 import { Toast } from './components/Toast/Toast';
@@ -70,6 +71,7 @@ export const AppContent: React.FC = () => {
       <NewDbModal />
       <ImportDbModal />
       <ExportDbModal />
+      <MaintenanceModal />
       <AboutModal />
       <Toast />
     </>

@@ -23,6 +23,8 @@ export default defineConfig({
         'src/cli/node-types.d.ts',
         'src/host/storage/node_fs.ts',
         'src/cli/index.ts',
+        'src/cli/engine.ts',
+        'src/cli/verify.ts',
         'src/cli/commands.ts',
         'src/cli/recover.ts',
         'src/cli/open.ts',

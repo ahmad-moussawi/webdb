@@ -78,7 +78,7 @@ import {
 } from "../core/js/page.c.js";
 import { CliUsageError } from "./args.js";
 import { formatDataType } from "./format.js";
-import { createEngine, type CoreMode } from "./open.js";
+import { createEngine, type CoreMode } from "./engine.js";
 
 const textDecoder = new TextDecoder();
 const VALID_ASCII_NAME_RE = /^[A-Za-z0-9_.\-$ ]+$/;

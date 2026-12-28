@@ -27,6 +27,7 @@ export const ImportDbModal: React.FC = () => {
     isImportDbModalOpen,
     importModalInitialMode,
     setIsImportDbModalOpen,
+    openMaintenanceModal,
     createDb,
     activeDbName,
     coreMode,
@@ -420,7 +421,22 @@ export const ImportDbModal: React.FC = () => {
                     {loadedFileDb ? 'Change File' : 'Browse...'}
                   </button>
                 </div>
-                {fileError && <div className="modal-field-error">{fileError}</div>}
+                {fileError && (
+                  <div className="modal-field-error" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                    <span>{fileError}</span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ height: '22px', padding: '0 8px', fontSize: '0.68rem', flexShrink: 0 }}
+                      onClick={() => {
+                        setIsImportDbModalOpen(false);
+                        openMaintenanceModal('recover');
+                      }}
+                    >
+                      Try Recover Tool →
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               /* 1B. Remote Database URL Input */

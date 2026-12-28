@@ -26,6 +26,9 @@ import {
   Table,
   Info,
   Globe,
+  ShieldCheck,
+  Minimize2,
+  Wrench,
 } from 'lucide-react';
 
 type MenuKey = 'file' | 'edit' | 'view' | 'database' | 'help' | null;
@@ -48,6 +51,7 @@ export const TopBar: React.FC = () => {
     openNewDbModal,
     openImportDbModal,
     openExportDbModal,
+    openMaintenanceModal,
     openNewTab,
     closeTab,
     activeTabId,
@@ -604,6 +608,49 @@ export const TopBar: React.FC = () => {
                 </button>
 
                 <div className="menubar-divider" />
+                <div className="menubar-section-label">Maintenance Tools</div>
+
+                <button
+                  type="button"
+                  id="menuVerifyDbBtn"
+                  className="menubar-option"
+                  onClick={() => closeMenuAndRun(() => openMaintenanceModal('verify'))}
+                >
+                  <span className="menubar-option-left">
+                    <span className="menubar-option-icon">
+                      <ShieldCheck size={14} />
+                    </span>
+                    <span>Verify Integrity...</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  id="menuVacuumDbBtn"
+                  className="menubar-option"
+                  onClick={() => closeMenuAndRun(() => openMaintenanceModal('vacuum'))}
+                >
+                  <span className="menubar-option-left">
+                    <span className="menubar-option-icon">
+                      <Minimize2 size={14} />
+                    </span>
+                    <span>Vacuum / Compact...</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  id="menuRecoverDbBtn"
+                  className="menubar-option"
+                  onClick={() => closeMenuAndRun(() => openMaintenanceModal('recover'))}
+                >
+                  <span className="menubar-option-left">
+                    <span className="menubar-option-icon">
+                      <Wrench size={14} />
+                    </span>
+                    <span>Recover Database...</span>
+                  </span>
+                </button>
+
+                <div className="menubar-divider" />
                 <div className="menubar-section-label">Core Execution Engine</div>
 
                 <button
@@ -785,6 +832,19 @@ export const TopBar: React.FC = () => {
         <div className="topbar-divider" />
 
         {/* Panel Layout Toggles */}
+        <button
+          type="button"
+          id="openMaintenanceBtn"
+          className="topbar-toggle-btn"
+          title="Database Maintenance Tools (Verify, Vacuum, Recover)"
+          aria-label="Database Maintenance Tools"
+          onClick={() => openMaintenanceModal('verify')}
+        >
+          <Wrench size={15} />
+        </button>
+
+        <div className="topbar-divider" />
+
         <div className="topbar-layout-toggles">
           <button
             type="button"
